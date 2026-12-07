@@ -1,0 +1,649 @@
+import Cocoa
+import SwiftUI
+
+extension Notification.Name {
+    static let openSnapLiteSettings = Notification.Name("SnapLite_OpenSettings")
+    static let selectSnapLiteSettingsTab = Notification.Name("SnapLite_SelectSettingsTab")
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, SelectionViewDelegate {
+    
+    static var shared: AppDelegate? {
+        NSApp.delegate as? AppDelegate
+    }
+    
+    private var statusItem: NSStatusItem!
+    private var overlayPanel: OverlayPanel?
+    private var hudPanel: FloatingHUDPanel?
+    private var clipboardPanel: ClipboardHistoryPanel?
+    private var toastPanel: NSPanel?
+    private var toastDismissWorkItem: DispatchWorkItem?
+    private var settingsWindow: NSWindow?
+    
+    // 持久保活令牌，彻底禁止 macOS 对后台菜单栏应用启用 App Nap 休眠，杜绝快捷键冷启动延迟
+    private var appNapActivityToken: NSObjectProtocol?
+    // 记录上次启动截屏的时间，防止冷启动重复触发打断正在进行的选区
+    private var lastCaptureStartTime: TimeInterval = 0
+    
+    var isCapturing: Bool {
+        overlayPanel != nil
+    }
+    
+    var isHUDOpen: Bool {
+        hudPanel?.isVisible == true
+    }
+    
+    var isHUDPinned: Bool {
+        HUDState.shared.isPinned
+    }
+    
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DiagnosticLogger.shared.installUncaughtExceptionHandler()
+        DiagnosticLogger.shared.log("App launching | macOS \(ProcessInfo.processInfo.operatingSystemVersionString)", category: "Lifecycle")
+        
+        // 1. 禁用 App Nap 与自动终止，保证在任何显示器、全屏应用或长时间闲置后快捷键首次按下即刻响应（同时允许系统正常息屏休眠）
+        appNapActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInteractive, .automaticTerminationDisabled, .suddenTerminationDisabled],
+            reason: "SnapLite Global HotKey Instant Response"
+        )
+        
+        // 2. 首次运行新构建版本时，自动清除 Mac 系统中残留的旧版本 TCC 权限记录
+        CaptureManager.autoResetStalePermissionsIfNeeded()
+        
+        setupAppIcon()
+        setupMainMenu()
+        setupStatusItem()
+        setupHotKey()
+        
+        SelectionCanvasFont.warmup()
+        VisionOCRService.warmup()
+        GlobalSelectionManager.shared.setup()
+        ClipboardManager.shared.startMonitoring()
+        
+        let hasCompletedOnboarding = UserDefaults.standard.bool(forKey: "SnapLite_HasCompletedOnboarding")
+        let hasScreen = CaptureManager.hasScreenCaptureAccess()
+        let hasAccessibility = AccessibilityManager.isAccessibilityTrusted()
+        
+        if !hasCompletedOnboarding || !hasScreen || !hasAccessibility {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                OnboardingPermissionPanel.shared.show()
+            }
+        }
+        
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(openSettings),
+            name: .openSnapLiteSettings,
+            object: nil
+        )
+        
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(openSettings),
+            name: NSNotification.Name("com.snaplite.openSettings"),
+            object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(startCapture),
+            name: NSNotification.Name("com.snaplite.startCapture"),
+            object: nil
+        )
+        
+        if CommandLine.arguments.contains("--settings") {
+            openSettings()
+        }
+    }
+    
+    private func setupAppIcon() {
+        if let iconUrl = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: iconUrl) {
+            NSApp.applicationIconImage = img
+        } else if let pngUrl = Bundle.main.url(forResource: "AppIcon", withExtension: "png"),
+                  let img = NSImage(contentsOf: pngUrl) {
+            NSApp.applicationIconImage = img
+        }
+    }
+    
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 简映", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "打开主控制台 / 仪表盘...", action: #selector(openSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "权限与授权向导...", action: #selector(openOnboardingGuide), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "退出 简映", action: #selector(quitApp), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+        
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+        
+        NSApp.mainMenu = mainMenu
+    }
+    
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        
+        if let button = statusItem.button {
+            if let icon = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "简映") {
+                icon.isTemplate = true
+                button.image = icon
+            } else {
+                button.title = "⌖"
+            }
+            button.target = self
+            button.action = #selector(onStatusBarButtonClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "简映 · 左键：展开剪贴板历史 · 右键：功能菜单"
+        }
+    }
+    
+    private func statusBarButtonScreenRect() -> CGRect? {
+        guard let button = statusItem?.button, let win = button.window else { return nil }
+        return win.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+    
+    @objc private func onStatusBarButtonClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = (event?.type == .rightMouseUp) || (event?.modifierFlags.contains(.control) == true)
+        
+        if isRightClick || ClipboardConfig.shared.statusBarClickBehavior == .menuOnLeftClick {
+            clipboardPanel?.hidePanel()
+            showStatusBarMenu()
+            return
+        }
+        
+        // 左键默认行为：直接展开/收起剪贴板历史面板（停靠于菜单栏图标正下方）
+        if let panel = clipboardPanel, panel.isVisible || panel.justClosedByOutsideClick {
+            panel.hidePanel()
+        } else {
+            showClipboardHistory(forceStatusBarAnchor: true)
+        }
+    }
+    
+    private func showStatusBarMenu() {
+        let menu = NSMenu()
+        
+        let captureDisplay = HotKeyManager.shared.currentDisplay
+        let clipDisplay = HotKeyManager.shared.clipboardHotKeyDisplay
+        
+        menu.addItem(NSMenuItem(title: "截屏 / OCR / 翻译 (\(captureDisplay))", action: #selector(onMenuStartCapture), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "剪贴板历史 (\(clipDisplay))", action: #selector(onMenuOpenClipboardHistory), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+        
+        let pauseTitle = ClipboardManager.shared.isPaused ? "恢复记录剪贴板" : "暂停记录剪贴板"
+        menu.addItem(NSMenuItem(title: pauseTitle, action: #selector(onMenuToggleClipboardPause), keyEquivalent: ""))
+        
+        let unpinnedCount = ClipboardManager.shared.unpinnedCount
+        let clearItem = NSMenuItem(
+            title: unpinnedCount > 0 ? "清除未置顶剪贴板历史 (\(unpinnedCount) 条)" : "清除未置顶剪贴板历史",
+            action: #selector(onMenuClearClipboardHistory),
+            keyEquivalent: ""
+        )
+        clearItem.isEnabled = unpinnedCount > 0
+        menu.addItem(clearItem)
+        menu.addItem(NSMenuItem.separator())
+        
+        menu.addItem(NSMenuItem(title: "打开主控制台 / 仪表盘...", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "剪贴板偏好设置...", action: #selector(openClipboardSettings), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "权限与授权向导...", action: #selector(openOnboardingGuide), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "退出 简映", action: #selector(quitApp), keyEquivalent: "q"))
+        
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+    
+    private func setupHotKey() {
+        HotKeyManager.shared.register { [weak self] in
+            self?.startCapture()
+        }
+        HotKeyManager.shared.registerClipboardHotKey { [weak self] in
+            self?.toggleClipboardHistoryFromHotKey()
+        }
+    }
+    
+    @objc func onMenuStartCapture() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+            self?.startCapture()
+        }
+    }
+    
+    @objc func onMenuOpenClipboardHistory() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.showClipboardHistory(forceStatusBarAnchor: true)
+        }
+    }
+    
+    @objc func onMenuToggleClipboardPause() {
+        ClipboardManager.shared.togglePause()
+    }
+    
+    @objc func onMenuClearClipboardHistory() {
+        ClipboardManager.shared.clearUnpinnedHistory()
+    }
+    
+    func toggleClipboardHistoryFromHotKey() {
+        guard ClipboardConfig.shared.isEnabled else { return }
+        if isCapturing { return }
+        
+        if let panel = clipboardPanel, panel.isVisible {
+            panel.hidePanel()
+        } else {
+            showClipboardHistory(forceStatusBarAnchor: false)
+        }
+    }
+    
+    func showClipboardHistory(forceStatusBarAnchor: Bool) {
+        GlobalSelectionManager.shared.hide()
+        if clipboardPanel == nil {
+            clipboardPanel = ClipboardHistoryPanel()
+        }
+        clipboardPanel?.showPanel(
+            statusBarAnchorRect: statusBarButtonScreenRect(),
+            forceStatusBarAnchor: forceStatusBarAnchor
+        )
+    }
+    
+    // MARK: - 剪贴板历史一键联动 SnapLite OCR / 翻译 / 问 AI
+    
+    func openOCRFromClipboard(image: CGImage, near anchorRect: CGRect) {
+        showHUD(near: anchorRect, placement: .besideSelection) { [weak self] in
+            OCRResultView(image: image) {
+                self?.closeHUD()
+            }
+        }
+    }
+    
+    func openTranslateFromClipboard(image: CGImage, near anchorRect: CGRect) {
+        showHUD(near: anchorRect, placement: .besideSelection) { [weak self] in
+            TranslateView(image: image) {
+                self?.closeHUD()
+            }
+        }
+    }
+    
+    func openTranslateFromClipboard(text: String, near anchorRect: CGRect) {
+        showHUD(near: anchorRect, placement: .besideSelection) { [weak self] in
+            TranslateView(text: text) {
+                self?.closeHUD()
+            }
+        }
+    }
+    
+    func openAskAIFromClipboard(image: CGImage, near anchorRect: CGRect) {
+        showHUD(near: anchorRect, placement: .besideSelection) { [weak self] in
+            AskAIView(image: image) {
+                self?.closeHUD()
+            }
+        }
+    }
+    
+    func openAskAIFromClipboard(text: String, near anchorRect: CGRect) {
+        showHUD(near: anchorRect, placement: .besideSelection) { [weak self] in
+            AskAIView(text: text) {
+                self?.closeHUD()
+            }
+        }
+    }
+    
+    @objc func openClipboardSettings() {
+        openSettings()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .selectSnapLiteSettingsTab, object: SettingsTab.clipboard.rawValue)
+        }
+    }
+    
+    @objc func openAIQuickPromptsSettings() {
+        openSettings()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .selectSnapLiteSettingsTab, object: SettingsTab.models.rawValue)
+        }
+    }
+    
+    @objc func startCapture() {
+        let now = ProcessInfo.processInfo.systemUptime
+        
+        // 防中断核心保护：若当前截屏面板刚打开 (< 0.55s) 或用户正在拖拽/标注/原位翻译中，绝不暴力关闭重建
+        if let existingPanel = overlayPanel, existingPanel.isVisible {
+            let selView = existingPanel.contentView as? SelectionView
+            if (now - lastCaptureStartTime < 0.55) || (selView?.isInteracting == true) {
+                existingPanel.orderFrontRegardless()
+                existingPanel.makeKey()
+                return
+            }
+        }
+        
+        GlobalSelectionManager.shared.hide()
+        clipboardPanel?.hidePanel()
+        overlayPanel?.close()
+        overlayPanel = nil
+        hudPanel?.close()
+        hudPanel = nil
+        
+        if !CaptureManager.hasScreenCaptureAccess() {
+            DiagnosticLogger.shared.logError("startCapture aborted: missing screen capture access", category: "Capture")
+            OnboardingPermissionPanel.shared.show()
+            return
+        }
+        
+        // 精准定位当前鼠标光标所在的物理显示器（支持多屏无缝切换）
+        let mouseLoc = NSEvent.mouseLocation
+        let targetScreen = NSScreen.screens.first { NSMouseInRect(mouseLoc, $0.frame, false) }
+            ?? NSScreen.screens.first { $0.frame.contains(mouseLoc) }
+            ?? NSScreen.main
+            ?? NSScreen.screens[0]
+        
+        guard let screenImage = CaptureManager.captureScreen(targetScreen) else {
+            DiagnosticLogger.shared.logError("CGDisplayCreateImage returned nil for screen \(targetScreen.frame)", category: "Capture")
+            let alert = NSAlert()
+            alert.messageText = "截屏失败"
+            alert.informativeText = "无法获取当前显示器图像，请检查屏幕权限设置。"
+            alert.runModal()
+            return
+        }
+        
+        DiagnosticLogger.shared.log("Captured screen \(screenImage.width)x\(screenImage.height), presenting overlay", category: "Capture")
+        
+        let panel = OverlayPanel(screen: targetScreen, backgroundImage: screenImage)
+        if let selView = panel.contentView as? SelectionView {
+            selView.delegate = self
+        }
+        self.overlayPanel = panel
+        self.lastCaptureStartTime = ProcessInfo.processInfo.systemUptime
+        
+        // 严格发挥 .nonactivatingPanel 零激活特性：不调用 activateAllWindows，
+        // 彻底避免异步激活抢焦点或拉起其他 Space 的设置窗口导致用户首次拖拽选区中断
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        if let selView = panel.contentView {
+            panel.makeFirstResponder(selView)
+        }
+    }
+    
+    func selectionViewDidCancel(_ view: SelectionView) {
+        overlayPanel?.close()
+        overlayPanel = nil
+    }
+    
+    func selectionView(_ view: SelectionView, didAction action: SelectionAction, cropImage: CGImage, selectionScreenRect: CGRect) {
+        overlayPanel?.close()
+        overlayPanel = nil
+        
+        switch action {
+        case .copy:
+            CaptureManager.copyToPasteboard(image: cropImage)
+            
+        case .ocr:
+            showHUD(near: selectionScreenRect, placement: .besideSelection) { [weak self] in
+                OCRResultView(image: cropImage) {
+                    self?.closeHUD()
+                }
+            }
+            
+        case .ocrCopyDirectly:
+            performSilentOCRAndCopy(image: cropImage, near: selectionScreenRect)
+            
+        case .translate:
+            showHUD(near: selectionScreenRect, placement: .besideSelection) { [weak self] in
+                TranslateView(image: cropImage) {
+                    self?.closeHUD()
+                }
+            }
+            
+        case .askAI:
+            showHUD(near: selectionScreenRect, placement: .besideSelection) { [weak self] in
+                AskAIView(image: cropImage) {
+                    self?.closeHUD()
+                }
+            }
+        }
+    }
+    
+    /// 静默离线提取文字并直接写入剪贴板（不展开大浮窗，在选区附近给出轻提示后自动退场）
+    private func performSilentOCRAndCopy(image: CGImage, near selectionRect: CGRect) {
+        Task { @MainActor [weak self] in
+            do {
+                let blocks = try await VisionOCRService.recognize(cgImage: image)
+                let merged = VisionOCRService.mergeText(from: blocks).trimmingCharacters(in: .whitespacesAndNewlines)
+                if merged.isEmpty {
+                    self?.showFloatingToast(message: "选区内未检测到清晰文字", isSuccess: false, near: selectionRect)
+                    return
+                }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(merged, forType: .string)
+                self?.showFloatingToast(message: "已提取并复制文本（共 \(merged.count) 字）", isSuccess: true, near: selectionRect)
+            } catch {
+                DiagnosticLogger.shared.logError("Silent OCR failed: \(error.localizedDescription)", category: "OCR")
+                self?.showFloatingToast(message: "文字提取失败：\(error.localizedDescription)", isSuccess: false, near: selectionRect)
+            }
+        }
+    }
+    
+    /// 非激活、零干扰轻提示胶囊（精准锚定在选区附近，绝不抢占宿主焦点）
+    func showFloatingToast(message: String, isSuccess: Bool = true, near anchorRect: CGRect) {
+        toastDismissWorkItem?.cancel()
+        toastPanel?.orderOut(nil)
+        
+        let panel: NSPanel
+        if let existing = toastPanel {
+            panel = existing
+        } else {
+            let p = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 260, height: 52),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.level = .floating
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.ignoresMouseEvents = true
+            p.isReleasedWhenClosed = false
+            self.toastPanel = p
+            panel = p
+        }
+        
+        let toastView = HStack(spacing: 7) {
+            Image(systemName: isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(isSuccess ? SnapTheme.successGreen : SnapTheme.warningOrange)
+            Text(message)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.primary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(
+            Capsule(style: .continuous)
+                .fill(SnapTheme.fclashCardBg)
+                .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 3)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.8)
+        )
+        .padding(10)
+        
+        let hosting = TransparentHostingView(rootView: toastView)
+        hosting.sizingOptions = []
+        let fitting = hosting.fittingSize
+        let size = NSSize(width: max(180, fitting.width), height: max(48, fitting.height))
+        hosting.frame = NSRect(origin: .zero, size: size)
+        panel.contentView = hosting
+        
+        let screen = FloatingHUDPanel.resolveTargetScreen(for: anchorRect)
+        let sf = screen.visibleFrame
+        let minX = sf.minX + 8
+        let maxX = max(minX, sf.maxX - size.width - 8)
+        let minY = sf.minY + 8
+        let maxY = max(minY, sf.maxY - size.height - 8)
+        
+        let posX = min(max(anchorRect.midX - size.width / 2, minX), maxX)
+        var posY = anchorRect.maxY + 4
+        if posY > maxY {
+            posY = anchorRect.midY - size.height / 2
+        }
+        posY = min(max(posY, minY), maxY)
+        
+        panel.setFrame(NSRect(origin: NSPoint(x: posX, y: posY), size: size), display: true, animate: false)
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            panel.animator().alphaValue = 1.0
+        }
+        
+        let dismissItem = DispatchWorkItem { [weak self] in
+            guard let p = self?.toastPanel else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.22
+                p.animator().alphaValue = 0
+            }, completionHandler: {
+                p.orderOut(nil)
+            })
+        }
+        toastDismissWorkItem = dismissItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.55, execute: dismissItem)
+    }
+    
+    func showHUD(
+        near rect: CGRect? = nil,
+        placement: HUDAnchorPlacement = .besideSelection,
+        @ViewBuilder content: () -> some View
+    ) {
+        hudPanel?.close()
+        let hud = FloatingHUDPanel(contentRect: NSRect(origin: .zero, size: FloatingHUDPanel.defaultSize))
+        self.hudPanel = hud
+        hud.show(with: content(), near: rect, placement: placement)
+    }
+    
+    func showTranslateHUD(text: String, sourceContext: SelectionSourceContext? = nil, near rect: CGRect? = nil) {
+        showHUD(near: rect, placement: .nearTextSelection) { [weak self] in
+            TranslateView(text: text, sourceContext: sourceContext) {
+                self?.closeHUD()
+            }
+        }
+    }
+    
+    /// 执行输入框译文覆盖替换（严格零剪贴板触碰；未锁定图钉时先暂藏浮窗以顺畅交还焦点）
+    func performReplaceInSourceInput(context: SelectionSourceContext, replacementText: String) async -> InputReplaceResult {
+        let shouldAutoClose = !HUDState.shared.isPinned
+        if shouldAutoClose {
+            hudPanel?.orderOut(nil)
+        }
+        
+        let result = await InputTextReplacer.replace(context: context, with: replacementText)
+        
+        switch result {
+        case .success:
+            if shouldAutoClose {
+                closeHUD()
+            }
+        case .appNotRunning, .focusLostOrUnsupported:
+            if shouldAutoClose, let hud = hudPanel {
+                hud.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        return result
+    }
+    
+    func showAskAIHUD(text: String, near rect: CGRect? = nil) {
+        showHUD(near: rect, placement: .nearTextSelection) { [weak self] in
+            AskAIView(text: text) {
+                self?.closeHUD()
+            }
+        }
+    }
+    
+    func closeHUD() {
+        hudPanel?.close()
+        hudPanel = nil
+    }
+    
+    @objc func openSettings() {
+        if let win = settingsWindow {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 670),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "简映"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.minSize = NSSize(width: 900, height: 620)
+        win.isMovableByWindowBackground = true
+        let activeScreen = FloatingHUDPanel.resolveTargetScreen(for: nil)
+        let sf = activeScreen.visibleFrame
+        win.setFrameOrigin(NSPoint(
+            x: sf.midX - win.frame.width / 2,
+            y: sf.midY - win.frame.height / 2
+        ))
+        win.isReleasedWhenClosed = false
+        win.acceptsMouseMovedEvents = true
+        win.contentView = NSHostingView(rootView: SettingsView())
+        
+        self.settingsWindow = win
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    
+    @objc func openOnboardingGuide() {
+        OnboardingPermissionPanel.shared.show()
+    }
+    
+    @objc func checkPermission() {
+        if CaptureManager.hasScreenCaptureAccess() && AccessibilityManager.isAccessibilityTrusted() {
+            let alert = NSAlert()
+            alert.messageText = "权限已全部就绪"
+            alert.informativeText = "简映 已获得系统屏幕录制与辅助功能权限，所有功能均可正常使用。"
+            alert.alertStyle = .informational
+            alert.runModal()
+        } else {
+            OnboardingPermissionPanel.shared.show()
+        }
+    }
+    
+    func applicationWillTerminate(_ notification: Notification) {
+        HotKeyManager.shared.unregister()
+        ClipboardManager.shared.stopMonitoring()
+        ClipboardManager.shared.performQuitCleanupIfNeeded()
+    }
+    
+    @objc func quitApp() {
+        HotKeyManager.shared.unregister()
+        ClipboardManager.shared.stopMonitoring()
+        ClipboardManager.shared.performQuitCleanupIfNeeded()
+        clipboardPanel?.close()
+        overlayPanel?.close()
+        hudPanel?.close()
+        settingsWindow?.close()
+        NSApp.terminate(nil)
+    }
+}

@@ -1,0 +1,57 @@
+# macOS system metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift Package Manager & Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Build outputs & installers
+build/
+*.app/
+*.pkg
+*.dmg
+*.zip
+
+# Local backups & non-app media workspaces
+Backup_*/
+PromoVideo/
+demo_clips/
+*.mp4
+*.mov
+*.wav
+
+# Logs, local runtime data & secrets (defense in depth)
+*.log
+*.env
+.env*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.sqlite
+*.sqlite3
+*.db
+history.json
+blobs/
+
+# Editor / Agent workspace files
+.vscode/
+.idea/
+.cursor/
+.trae/
+.agents/
