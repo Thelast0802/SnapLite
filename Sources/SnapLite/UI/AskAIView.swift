@@ -548,12 +548,22 @@ struct MarkdownRichTextView: View {
         return result
     }
     
+    private func renderInlineMarkdown(_ raw: String) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attributed = try? AttributedString(markdown: raw, options: options) {
+            return Text(attributed)
+        }
+        return Text(raw)
+    }
+    
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(items) { item in
                 switch item.type {
                 case .heading(let level):
-                    Text(LocalizedStringKey(item.text))
+                    renderInlineMarkdown(item.text)
                         .font(.system(size: level <= 2 ? 14.5 : 13.5, weight: .semibold))
                         .tracking(0.25)
                         .foregroundColor(.primary)
@@ -566,7 +576,7 @@ struct MarkdownRichTextView: View {
                             .fill(SnapTheme.accent.opacity(0.75))
                             .frame(width: 5, height: 5)
                             .padding(.top, 7)
-                        Text(LocalizedStringKey(item.text))
+                        renderInlineMarkdown(item.text)
                             .font(.system(size: 13.5, weight: .regular))
                             .tracking(0.25)
                             .lineSpacing(5.5)
@@ -581,7 +591,7 @@ struct MarkdownRichTextView: View {
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(SnapTheme.accent)
                             .frame(minWidth: 18, alignment: .trailing)
-                        Text(LocalizedStringKey(item.text))
+                        renderInlineMarkdown(item.text)
                             .font(.system(size: 13.5, weight: .regular))
                             .tracking(0.25)
                             .lineSpacing(5.5)
@@ -631,7 +641,7 @@ struct MarkdownRichTextView: View {
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(SnapTheme.accent.opacity(0.6))
                             .frame(width: 3)
-                        Text(LocalizedStringKey(item.text))
+                        renderInlineMarkdown(item.text)
                             .font(.system(size: 13, weight: .regular))
                             .tracking(0.2)
                             .lineSpacing(5)
@@ -641,7 +651,7 @@ struct MarkdownRichTextView: View {
                     .padding(.vertical, 2)
                     
                 case .paragraph:
-                    Text(LocalizedStringKey(item.text))
+                    renderInlineMarkdown(item.text)
                         .font(.system(size: 13.5, weight: .regular))
                         .tracking(0.25)
                         .lineSpacing(6)
@@ -650,5 +660,14 @@ struct MarkdownRichTextView: View {
                 }
             }
         }
+        // 安全拦截：仅允许标准 http/https 网页链接，拒绝 file:// / shortcuts:// / ssh:// 等本地系统协议注入
+        .environment(\.openURL, OpenURLAction { url in
+            guard let scheme = url.scheme?.lowercased(),
+                  (scheme == "https" || scheme == "http"),
+                  let host = url.host, !host.isEmpty else {
+                return .discarded
+            }
+            return .systemAction
+        })
     }
 }

@@ -160,7 +160,7 @@ flowchart TD
 | **静默轻提示胶囊** | `AppDelegate.toastPanel: NSPanel` | `[.borderless, .nonactivatingPanel]` | `.floating` | `[.canJoinAllSpaces, .fullScreenAuxiliary, .transient]` | `ignoresMouseEvents = true`，静默 OCR 直复制后锚定于选区附近淡入展示 `1.55s` 后淡出退场。 |
 | **权限引导向导** | `OnboardingPermissionPanel: NSPanel` | `[.titled, .closable, .fullSizeContentView]` | `.floating` | `[.canJoinAllSpaces, .fullScreenAuxiliary]` | `620 × 620 pt`，居中于当前活动屏，`0.8s` 轮询真实权限状态，支持一键重置旧版 TCC 权限与拖拽授权。 |
 | **拖拽授权浮窗** | `PermissionDragHUDPanel: NSPanel` | `[.borderless, .nonactivatingPanel]` | `.floating` | `[.canJoinAllSpaces, .fullScreenAuxiliary, .transient]` | `504 × 114 pt`，位于活动屏底缘上方 `32pt` 居中，支持 `.screenRecording` / `.accessibility`，授权生效后 `1.2s` 自动关闭。 |
-| **主控制台 / 设置** | `SettingsView` 宿主 `NSWindow` | `[.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]` | `.normal` | 默认 | 默认 `960 × 670 pt`（最小 `900 × 620 pt`），隐藏标题栏，左侧 `196pt` 可折叠侧边栏 + 7 大 Tab；支持 `--settings` 启动参数与分布式通知拉起。 |
+| **主控制台 / 设置** | `SettingsView` 宿主 `NSWindow` | `[.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]` | `.normal` | 默认 | 默认 `960 × 670 pt`（最小 `900 × 620 pt`），隐藏标题栏，左侧 `196pt` 可折叠侧边栏 + 7 大 Tab；支持 `--settings` 启动参数。 |
 
 ### 3.2 后台保活、菜单栏交互与系统唤醒自愈
 
@@ -294,7 +294,7 @@ flowchart TD
      * 历史最大保留条数（`50` / `100` / `200` / `500`）、记录图片开关、本地离线搜索截图文字开关，以及「清除未置顶历史」「全部清空（含置顶）」按钮（均同步清空全部缩略图缓存）。
    * 隐私保护：自动忽略密码与敏感内容开关（内置 8 种敏感剪贴板类型与 11 款密码管理器 Bundle ID）+ 自定义忽略应用名单。
 5. **离线引擎 (`offlineModels` · 本地神经引擎)**:
-   * 「一键检查与自愈修复」总控卡片 + Apple Vision ANE 引擎卡 + `LocalTranslationBridge` 卡片（含跳转系统离线语言包入口）+ Apple NaturalLanguage 语种分析卡。
+   * 「一键检查与自愈修复」总控卡片 + Apple Vision ANE 引擎卡 + `LocalTranslationBridge` 免 Key 在线翻译通道卡（含跳转翻译与划词配置入口）+ Apple NaturalLanguage 语种分析卡。
 6. **快捷指令 (`shortcuts` · 快捷键设置)**:
    * 截屏热键（默认 `⌥A`，含 `⌥S` / `⌥D` / `⌘⇧A` / `⌃⌥A` 预设）与剪贴板热键双槽位录制器（自动检测双槽位冲突）+ 截屏单键指令速查卡 + 剪贴板键盘指令速查卡。
 7. **工具与权限 (`about` · 系统工具与权限)**:

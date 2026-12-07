@@ -11,18 +11,18 @@ echo "=========================================="
 # 1. Compile fresh application bundle
 ./build_app.sh
 
-APP_BUNDLE="build/SnapLite.app"
+APP_NAME="简映"
+APP_BUNDLE="build/${APP_NAME}.app"
 DMG_ROOT="build/dmg_root"
-DMG_OUTPUT="build/SnapLite-Installer.dmg"
-DESKTOP_OUTPUT="${HOME}/Desktop/SnapLite-Installer.dmg"
+DMG_OUTPUT="build/${APP_NAME}-Installer.dmg"
 
 echo "==> 1. Preparing DMG staging directory..."
 rm -rf "$DMG_ROOT" "$DMG_OUTPUT"
 mkdir -p "$DMG_ROOT"
 
 # Copy App Bundle
-echo "==> 2. Copying SnapLite.app to installer root..."
-cp -R "$APP_BUNDLE" "$DMG_ROOT/SnapLite.app"
+echo "==> 2. Copying ${APP_NAME}.app to installer root..."
+cp -R "$APP_BUNDLE" "$DMG_ROOT/${APP_NAME}.app"
 
 # Create /Applications symlink
 echo "==> 3. Creating Applications symlink..."
@@ -57,11 +57,12 @@ EOF
 if [ -f "Resources/AppIcon.icns" ]; then
     cp Resources/AppIcon.icns "$DMG_ROOT/.VolumeIcon.icns" 2>/dev/null || true
 fi
+xattr -cr "$DMG_ROOT" 2>/dev/null || true
 
 # 5. Create compressed DMG
 echo "==> 5. Creating compressed DMG image..."
 hdiutil create \
-  -volname "SnapLite" \
+  -volname "${APP_NAME}" \
   -srcfolder "$DMG_ROOT" \
   -ov \
   -format UDZO \
@@ -70,15 +71,10 @@ hdiutil create \
 # Clean staging directory
 rm -rf "$DMG_ROOT"
 
-# Copy to Desktop for user convenience
-echo "==> 6. Copying installer to Desktop..."
-cp "$DMG_OUTPUT" "$DESKTOP_OUTPUT"
-
 DMG_SIZE=$(du -sh "$DMG_OUTPUT" | cut -f1)
 
 echo "=========================================="
 echo "🎉 DMG Packaging Complete!"
 echo "   Output: $DMG_OUTPUT"
-echo "   Desktop: $DESKTOP_OUTPUT"
 echo "   File Size: $DMG_SIZE"
 echo "=========================================="

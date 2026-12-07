@@ -1,6 +1,5 @@
 import Foundation
 import CoreGraphics
-import Translation
 
 struct TranslatedBlock: Identifiable, Sendable {
     let id: UUID
@@ -17,6 +16,21 @@ struct TranslatedBlock: Identifiable, Sendable {
 }
 
 final class LocalTranslationBridge: Sendable {
+    
+    /// 无痕网络会话（禁用磁盘 URLCache 与 Cookie，绝不在 ~/Library/Caches 落盘任何待译文本记录）
+    private static let ephemeralSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        return URLSession(configuration: cfg)
+    }()
+    
+    private static let formAllowedCharacters: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
     
     /// 判断文本是否已经主要是英文/ASCII（不含中文、日文、韩文、西里尔文等非拉丁脚本）
     private static func isMostlyEnglishOrASCII(_ text: String) -> Bool {
@@ -35,7 +49,7 @@ final class LocalTranslationBridge: Sendable {
         return Double(nonLatinCount) / Double(nonSpace.count) <= 0.05
     }
     
-    // MARK: - 基础免配置高精度翻译引擎 (无需任何 API Key，开箱即用)
+    // MARK: - 免 API Key 在线轻量翻译通道 (无需配置任何密钥，开箱即用)
     
     /// 将文本翻译为目标语言（完全解耦 API Key，开箱即用）
     static func translateFree(text: String, targetLang: String = "中文（简体）") async throws -> String {
@@ -106,14 +120,19 @@ final class LocalTranslationBridge: Sendable {
             URLQueryItem(name: "client", value: "gtx"),
             URLQueryItem(name: "sl", value: "auto"),
             URLQueryItem(name: "tl", value: target),
-            URLQueryItem(name: "dt", value: "t"),
-            URLQueryItem(name: "q", value: text)
+            URLQueryItem(name: "dt", value: "t")
         ]
-        guard let url = comp.url else { throw URLError(.badURL) }
+        guard let url = comp.url,
+              let encodedText = text.addingPercentEncoding(withAllowedCharacters: formAllowedCharacters) else {
+            throw URLError(.badURL)
+        }
         var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("q=\(encodedText)".utf8)
         req.timeoutInterval = 6.0
         
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, _) = try await ephemeralSession.data(for: req)
         if let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
            let segments = json.first as? [[Any]] {
             var result = ""
@@ -141,7 +160,7 @@ final class LocalTranslationBridge: Sendable {
         var req = URLRequest(url: url)
         req.timeoutInterval = 6.0
         
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, _) = try await ephemeralSession.data(for: req)
         struct Resp: Decodable {
             struct DataObj: Decodable {
                 let translatedText: String

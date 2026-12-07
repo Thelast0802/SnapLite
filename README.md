@@ -146,7 +146,7 @@ chmod +x build_release.sh
 - `build/简映-Installer.pkg`（约 1.7 MB，双击即可安装到 `/Applications`）
 - `build/简映-Installer.zip`（约 1.7 MB，解压拖入应用程序即可）
 
-> 如需本地开发调试并自动同步至 `/Applications/SnapLite.app`，也可运行 `./build_app.sh`；如需制作 `.dmg` 镜像，可运行 `./create_dmg.sh`。
+> 如需本地开发调试并自动同步至 `/Applications/简映.app`，也可运行 `./build_app.sh`；如需制作 `.dmg` 镜像，可运行 `./create_dmg.sh`。
 
 ### 首次启动权限说明
 1. **屏幕录制权限**：用于截取选区画面与 Apple Vision 本地离线 OCR 识别。
@@ -157,11 +157,12 @@ chmod +x build_release.sh
 
 ## 🔒 隐私与安全设计
 
-- **离线优先**：截屏、轻量标注、Apple Vision OCR 与剪贴板历史截图搜字全部在本地设备完成，不上传任何画面或剪贴板数据。
-- **零遥测、零账号体系**：无任何统计埋点、无强制登录；所有剪贴板历史仅存于本机 `~/Library/Application Support/SnapLite/Clipboard/`，并默认在退出时自动清理。
+- **离线优先**：截屏、轻量标注、Apple Vision OCR 与剪贴板历史截图搜字 **100% 在本地设备离线完成**，不上传任何画面或剪贴板数据。
+- **API 密钥系统钥匙串加密**：所有云端服务商的 API Key 均通过 macOS **Keychain（系统钥匙串）** 加密存储，绝不明文写入 `UserDefaults` `.plist` 配置文件。
+- **剪贴板本地私有隔离**：无任何统计埋点与强制账号体系；剪贴板历史仅存于本机 `~/Library/Application Support/SnapLite/Clipboard/`（强制 `0700`/`0600` 仅当前用户可读写权限、自动排除未加密备份，并防护路径穿越），默认在退出时自动清理。
 - **密码管理器保护**：剪贴板监听自动跳过 1Password、Bitwarden、KeePassXC、钥匙串等 11 款密码管理器及 8 种系统敏感剪贴板类型。
-- **本地错误诊断日志默认严格关闭**：仅在用户手动开启后写入 `~/Library/Logs/SnapLite/diagnostic.log`（512 KB 自动轮转），且**绝不记录任何剪贴板内容、OCR 文本、翻译内容或 API Key**。
-- **云端 AI 按需直连**：仅在你主动点击「问 AI / AI 精翻 / AI 结构化提取」时，直连你在设置中自行配置的 OpenAI 兼容接口，不经过任何第三方中转服务器。
+- **本地错误诊断日志默认严格关闭**：仅在用户手动开启后写入 `~/Library/Logs/SnapLite/diagnostic.log`（`0600` 权限，512 KB 自动轮转），且**绝不记录任何剪贴板内容、OCR 文本、翻译内容或 API Key**。
+- **按需无痕联网与 HTTPS 强校验**：免 Key 翻译仅在你主动触发翻译时通过无痕会话（零磁盘缓存、零 Cookie）请求公共在线翻译通道（Google / MyMemory）；云端 AI 仅在主动点击「问 AI / AI 精翻 / AI 结构化提取」时直连你配置的 `https://` 接口（仅本机 `localhost` 允许 `http://`），跨域重定向自动剥离鉴权头，不经过任何第三方中转服务器。
 
 ---
 

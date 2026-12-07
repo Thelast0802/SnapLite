@@ -39,6 +39,7 @@ swiftc -Osize -wmo \
   -framework UniformTypeIdentifiers \
   -framework AVFoundation \
   -framework CryptoKit \
+  -framework Security \
   $SWIFT_FILES \
   -o "$MACOS_DIR/SnapLite"
 
@@ -55,7 +56,8 @@ if [ -f "Resources/AppIcon.png" ]; then
     cp Resources/AppIcon.png "$RESOURCES_DIR/AppIcon.png"
 fi
 
-echo "==> 5. Ad-hoc signing app bundle..."
+echo "==> 5. Clearing extended attributes & Ad-hoc signing app bundle..."
+xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 codesign --force --deep --sign - "$APP_BUNDLE"
 
 PKG_ROOT="build/pkg_staging_root"
@@ -67,6 +69,7 @@ rm -rf "$PKG_ROOT" "$PKG_OUTPUT" "$ZIP_OUTPUT"
 mkdir -p "$PKG_ROOT"
 
 cp -R "$APP_BUNDLE" "$PKG_ROOT/${APP_NAME}.app"
+xattr -cr "$PKG_ROOT" 2>/dev/null || true
 
 echo "==> 7. Building macOS native .pkg installer ($PKG_OUTPUT)..."
 pkgbuild \
@@ -76,8 +79,8 @@ pkgbuild \
   --version "3.0.0" \
   "$PKG_OUTPUT"
 
-echo "==> 8. Creating compressed distribution archive ($ZIP_OUTPUT)..."
-ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_OUTPUT"
+echo "==> 8. Creating clean compressed distribution archive ($ZIP_OUTPUT, no resource forks)..."
+ditto -c -k --norsrc --keepParent "$APP_BUNDLE" "$ZIP_OUTPUT"
 
 rm -rf "$PKG_ROOT"
 

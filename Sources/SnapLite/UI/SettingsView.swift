@@ -196,12 +196,14 @@ final class SettingsViewModel: ObservableObject {
             return
         }
         
-        var base = settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if base.hasSuffix("/") {
-            base.removeLast()
-        }
-        guard let url = URL(string: "\(base)/chat/completions") else {
-            testResultError = "API Base URL 格式无效"
+        let rawBase = settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (config.selectedEditingPreset?.defaultURL ?? "")
+            : settings.baseURL
+        let url: URL
+        do {
+            url = try OpenAIClient.validatedChatCompletionsURL(from: rawBase)
+        } catch {
+            testResultError = error.localizedDescription
             isTesting = false
             return
         }
@@ -222,7 +224,7 @@ final class SettingsViewModel: ObservableObject {
         
         Task { [weak self] in
             do {
-                let (_, response) = try await URLSession.shared.data(for: request)
+                let (_, response) = try await OpenAIClient.shared.performDataRequest(request)
                 let elapsed = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
                 if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                     DispatchQueue.main.async {
@@ -238,7 +240,7 @@ final class SettingsViewModel: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.testResultError = error.localizedDescription
+                    self?.testResultError = OpenAIClient.sanitizeErrorMessage(error.localizedDescription)
                     self?.isTesting = false
                 }
             }
@@ -1483,7 +1485,7 @@ struct SettingsView: View {
                                         .background(Capsule().fill(SnapTheme.fclashRunningGreenBg))
                                 }
                             }
-                            Text("每个服务商独立保存 API Key、Base URL 与 Model，切换卡片互不覆盖。不填 Key 时默认使用内置免配置翻译引擎。")
+                            Text("每个服务商独立保存参数，API Key 加密存储于 macOS 系统钥匙串（Keychain），切换卡片互不覆盖。不填 Key 时默认使用免配置翻译通道。")
                                 .font(.system(size: 12, weight: .regular))
                                 .tracking(0.15)
                                 .foregroundColor(.secondary)
@@ -1992,10 +1994,10 @@ struct SettingsView: View {
                             .foregroundColor(.white)
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("本地端侧计算与离线神经网络模型 (零 API Key 依赖)")
+                        Text("本地端侧神经引擎与免 Key 翻译通道")
                             .font(.system(size: 14, weight: .semibold))
                             .tracking(0.2)
-                        Text("无需配置任何云端 API Key，截屏提取、复制全部、原位翻译与划词翻译均可毫秒级运行。")
+                        Text("截屏与 Vision ANE 文字识别 100% 在本地离线完成；免配置翻译在触发时通过无痕在线通道即开即用，无需注册或配置 API Key。")
                             .font(.system(size: 12, weight: .regular))
                             .tracking(0.15)
                             .foregroundColor(.secondary)
@@ -2050,14 +2052,18 @@ struct SettingsView: View {
             )
             
             offlineModelCard(
-                title: "免配置智能双语翻译引擎 (LocalTranslationBridge)",
-                tag: "开箱即用 · 零 API Key",
+                title: "免配置智能双语翻译通道 (LocalTranslationBridge)",
+                tag: "免 Key 在线通道 · 零配置即用",
                 icon: "character.bubble.fill",
                 accentColor: SnapTheme.accent,
-                statusText: "运行中 · 默认译为简体中文",
-                desc: "完全解耦云端 API Key 的高精翻译通道，内置中英混杂智能识别逻辑：默认严格保留已有中文不变，仅翻译外文段落。",
-                primaryButtonTitle: "管理系统离线语言包",
-                primaryAction: { vm.openSystemTranslationSettings() }
+                statusText: "按需无痕联网 · 默认译为简体中文",
+                desc: "完全解耦大模型 API Key 的轻量在线双源翻译通道（Google / MyMemory），仅在你主动触发翻译时通过无痕会话发送待译文本（禁用磁盘缓存与 Cookie），默认严格保留原文中文不变。",
+                primaryButtonTitle: "前往翻译与划词配置",
+                primaryAction: {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+                        vm.activeTab = .preferences
+                    }
+                }
             )
             
             offlineModelCard(

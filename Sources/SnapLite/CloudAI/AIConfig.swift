@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import SwiftUI
 
 enum TranslationPresentationStyle: String, CaseIterable, Identifiable {
@@ -97,6 +98,63 @@ struct ExcludedApp: Codable, Identifiable, Equatable {
     let name: String
 }
 
+// MARK: - macOS 系统钥匙串安全存储层（将全部 API Key 加密存入登录钥匙串，杜绝 plist 明文泄露）
+
+private enum KeychainSecretStore {
+    private static let service = "com.snaplite.app"
+    private static let account = "provider_api_keys_v1"
+    
+    static func loadApiKeys() -> [String: String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+    
+    @discardableResult
+    static func saveApiKeys(_ keys: [String: String]) -> Bool {
+        let filtered = keys.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        
+        if filtered.isEmpty {
+            let status = SecItemDelete(baseQuery as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        
+        guard let data = try? JSONEncoder().encode(filtered) else { return false }
+        let updateAttrs: [String: Any] = [kSecValueData as String: data]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        // 若旧条目属性冲突，删除后重建
+        SecItemDelete(baseQuery as CFDictionary)
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+}
+
 // MARK: - 服务商独立参数模型 (每个 AI 服务商独立保存自己的 API Key、Base URL 与 Model)
 
 struct ProviderSettings: Codable, Equatable {
@@ -143,11 +201,29 @@ final class AIConfig: ObservableObject {
     }
     
     /// 所有服务商的独立配置字典 [ProviderID: ProviderSettings]
+    /// 内存中保留完整字段以供 UI 绑定；落盘时 API Key 仅加密写入 macOS Keychain，UserDefaults 内置空脱敏
     @Published var providerSettings: [String: ProviderSettings] {
         didSet {
-            if let data = try? JSONEncoder().encode(providerSettings) {
-                defaults.set(data, forKey: keyProviderSettingsDict)
+            Self.persistProviderSettings(providerSettings, to: defaults, defaultsKey: keyProviderSettingsDict)
+        }
+    }
+    
+    private static func persistProviderSettings(
+        _ dict: [String: ProviderSettings],
+        to defaults: UserDefaults,
+        defaultsKey: String
+    ) {
+        let keyMap = dict.mapValues { $0.apiKey }
+        let savedToKeychain = KeychainSecretStore.saveApiKeys(keyMap)
+        if savedToKeychain {
+            let redacted = dict.mapValues { item in
+                ProviderSettings(apiKey: "", baseURL: item.baseURL, model: item.model)
             }
+            if let data = try? JSONEncoder().encode(redacted) {
+                defaults.set(data, forKey: defaultsKey)
+            }
+        } else if let data = try? JSONEncoder().encode(dict) {
+            defaults.set(data, forKey: defaultsKey)
         }
     }
     
@@ -242,14 +318,17 @@ final class AIConfig: ObservableObject {
             self.customPresets = []
         }
         
-        // 加载所有服务商的独立配置
+        // 加载所有服务商的独立配置（BaseURL / Model 来自 UserDefaults，API Key 来自系统 Keychain）
         var settingsDict: [String: ProviderSettings] = [:]
+        var hadPlaintextKeyInDefaults = false
         if let data = defaults.data(forKey: keyProviderSettingsDict),
            let dict = try? JSONDecoder().decode([String: ProviderSettings].self, from: data) {
             settingsDict = dict
+            hadPlaintextKeyInDefaults = dict.values.contains { !$0.apiKey.isEmpty }
         }
         
         // 迁移遗留单一 key（若首次升级）
+        let hasLegacyKey = defaults.object(forKey: keyLegacyApiKey) != nil
         if settingsDict.isEmpty {
             let legacyKey = defaults.string(forKey: keyLegacyApiKey) ?? ""
             let legacyURL = defaults.string(forKey: keyLegacyBaseURL) ?? ""
@@ -260,10 +339,27 @@ final class AIConfig: ObservableObject {
                     baseURL: legacyURL.isEmpty ? "https://api.xiaomimimo.com/v1" : legacyURL,
                     model: legacyModel.isEmpty ? "mimo-v2.6-flash" : legacyModel
                 )
+                if !legacyKey.isEmpty {
+                    hadPlaintextKeyInDefaults = true
+                }
             }
         }
         
+        // 合并 macOS Keychain 中的加密 API Key（优先采用 Keychain，同时无缝吸收旧版明文 Key）
+        let keychainKeys = KeychainSecretStore.loadApiKeys()
+        for (providerId, secKey) in keychainKeys where !secKey.isEmpty {
+            var entry = settingsDict[providerId] ?? ProviderSettings()
+            entry.apiKey = secKey
+            settingsDict[providerId] = entry
+        }
+        
         self.providerSettings = settingsDict
+        
+        // 若检测到旧版 UserDefaults 中存在明文 Key，立即迁入 Keychain 并擦除 plist 明文残留
+        if hadPlaintextKeyInDefaults || hasLegacyKey {
+            Self.persistProviderSettings(settingsDict, to: defaults, defaultsKey: keyProviderSettingsDict)
+            defaults.removeObject(forKey: keyLegacyApiKey)
+        }
         self.isQuickSelectionEnabled = defaults.object(forKey: keyQuickSelectionEnabled) as? Bool ?? true
         self.isQuickSelectionMultiClickEnabled = defaults.object(forKey: keyQuickSelectionMultiClickEnabled) as? Bool ?? true
         

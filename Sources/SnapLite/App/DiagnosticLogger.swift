@@ -130,8 +130,11 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
         let dir = logDirectoryURL
         let file = logFileURL
         
+        let dirAttrs: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: Int16(0o700))]
         if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: dirAttrs)
+        } else {
+            try? fm.setAttributes(dirAttrs, ofItemAtPath: dir.path)
         }
         
         // 超过 512 KB 时自动轮转覆盖旧备份，确保总磁盘占用始终 <= 1 MB
@@ -140,6 +143,7 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
            size >= Self.maxLogFileBytes {
             try? fm.removeItem(at: previousLogFileURL)
             try? fm.moveItem(at: file, to: previousLogFileURL)
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: previousLogFileURL.path)
         }
         
         guard let data = line.data(using: .utf8) else { return }
@@ -151,6 +155,7 @@ final class DiagnosticLogger: ObservableObject, @unchecked Sendable {
             }
         } else {
             try? data.write(to: file, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: file.path)
         }
         
         DispatchQueue.main.async { [weak self] in

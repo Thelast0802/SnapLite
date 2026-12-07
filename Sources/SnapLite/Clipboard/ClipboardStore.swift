@@ -16,8 +16,10 @@ final class ClipboardStore {
     let indexFileURL: URL
     
     private init() {
+        let fallbackAppSupport = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            ?? fallbackAppSupport
         self.rootDirectory = appSupport.appendingPathComponent("SnapLite/Clipboard", isDirectory: true)
         self.blobsDirectory = rootDirectory.appendingPathComponent("blobs", isDirectory: true)
         self.indexFileURL = rootDirectory.appendingPathComponent("history.json", isDirectory: false)
@@ -25,7 +27,48 @@ final class ClipboardStore {
         thumbCache.countLimit = 80
         thumbCache.totalCostLimit = 12 * 1024 * 1024
         
-        try? fm.createDirectory(at: blobsDirectory, withIntermediateDirectories: true)
+        ensurePrivateDirectories()
+    }
+    
+    /// 确保剪贴板目录仅当前用户可读写 (0700)，并标记排除在未加密云端/系统备份之外
+    private func ensurePrivateDirectories() {
+        let dirAttrs: [FileAttributeKey: Any] = [.posixPermissions: NSNumber(value: Int16(0o700))]
+        if !fm.fileExists(atPath: rootDirectory.path) {
+            try? fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true, attributes: dirAttrs)
+        } else {
+            try? fm.setAttributes(dirAttrs, ofItemAtPath: rootDirectory.path)
+        }
+        if !fm.fileExists(atPath: blobsDirectory.path) {
+            try? fm.createDirectory(at: blobsDirectory, withIntermediateDirectories: true, attributes: dirAttrs)
+        } else {
+            try? fm.setAttributes(dirAttrs, ofItemAtPath: blobsDirectory.path)
+        }
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        var mutableRoot = rootDirectory
+        try? mutableRoot.setResourceValues(resourceValues)
+    }
+    
+    private static func writePrivateData(_ data: Data, to url: URL, fm: FileManager) throws {
+        try data.write(to: url, options: [.atomic])
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: url.path)
+    }
+    
+    /// 严格校验单级 Blob 文件名，彻底阻断 `..` / `/` 目录穿越读取或误删风险
+    private static func safeBlobURL(fileName: String?, in blobsDir: URL) -> URL? {
+        guard let raw = fileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw != ".",
+              raw != "..",
+              !raw.contains("/"),
+              !raw.contains("\\"),
+              (raw as NSString).lastPathComponent == raw else {
+            return nil
+        }
+        let candidate = blobsDir.appendingPathComponent(raw, isDirectory: false).standardizedFileURL
+        let basePrefix = blobsDir.standardizedFileURL.path + "/"
+        guard candidate.path.hasPrefix(basePrefix) else { return nil }
+        return candidate
     }
     
     // MARK: - 元数据读写
@@ -39,11 +82,11 @@ final class ClipboardStore {
     
     func saveItemsAsync(_ items: [ClipboardItem]) {
         let snapshot = items
-        ioQueue.async { [indexFileURL] in
+        ioQueue.async { [indexFileURL, fm] in
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             guard let data = try? encoder.encode(snapshot) else { return }
-            try? data.write(to: indexFileURL, options: [.atomic])
+            try? Self.writePrivateData(data, to: indexFileURL, fm: fm)
         }
     }
     
@@ -54,7 +97,7 @@ final class ClipboardStore {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             guard let data = try? encoder.encode(snapshot) else { return }
-            try? data.write(to: indexFileURL, options: [.atomic])
+            try? Self.writePrivateData(data, to: indexFileURL, fm: fm)
         }
     }
     
@@ -67,12 +110,14 @@ final class ClipboardStore {
     
     /// 将 CGImage 同步生成 PNG 原图与轻量缩略图写入磁盘，返回文件名与像素尺寸
     func saveImage(_ cgImage: CGImage, id: UUID) -> (imageFile: String, thumbFile: String, width: Int, height: Int)? {
-        try? fm.createDirectory(at: blobsDirectory, withIntermediateDirectories: true)
+        ensurePrivateDirectories()
         
         let imageFileName = "\(id.uuidString).png"
         let thumbFileName = "\(id.uuidString)_thumb.png"
-        let imageURL = blobsDirectory.appendingPathComponent(imageFileName)
-        let thumbURL = blobsDirectory.appendingPathComponent(thumbFileName)
+        guard let imageURL = Self.safeBlobURL(fileName: imageFileName, in: blobsDirectory),
+              let thumbURL = Self.safeBlobURL(fileName: thumbFileName, in: blobsDirectory) else {
+            return nil
+        }
         
         guard writePNG(cgImage: cgImage, to: imageURL) else { return nil }
         
@@ -89,11 +134,11 @@ final class ClipboardStore {
     /// 将可选富文本 RTF 数据存入磁盘
     func saveRTFData(_ data: Data, id: UUID) -> String? {
         guard data.count > 0 && data.count <= 512 * 1024 else { return nil }
-        try? fm.createDirectory(at: blobsDirectory, withIntermediateDirectories: true)
+        ensurePrivateDirectories()
         let fileName = "\(id.uuidString).rtf"
-        let url = blobsDirectory.appendingPathComponent(fileName)
+        guard let url = Self.safeBlobURL(fileName: fileName, in: blobsDirectory) else { return nil }
         do {
-            try data.write(to: url, options: [.atomic])
+            try Self.writePrivateData(data, to: url, fm: fm)
             return fileName
         } catch {
             return nil
@@ -101,34 +146,32 @@ final class ClipboardStore {
     }
     
     func loadRTFData(fileName: String) -> Data? {
-        let url = blobsDirectory.appendingPathComponent(fileName)
+        guard let url = Self.safeBlobURL(fileName: fileName, in: blobsDirectory) else { return nil }
         return try? Data(contentsOf: url)
     }
     
     /// 获取列表缩略图（优先内存缓存，极速零卡顿）
     func loadThumbnail(for item: ClipboardItem) -> NSImage? {
         let fileName = item.thumbFileName ?? item.imageFileName
-        guard let name = fileName else { return nil }
-        if let cached = thumbCache.object(forKey: name as NSString) {
+        guard let url = Self.safeBlobURL(fileName: fileName, in: blobsDirectory) else { return nil }
+        let cacheKey = url.lastPathComponent as NSString
+        if let cached = thumbCache.object(forKey: cacheKey) {
             return cached
         }
-        let url = blobsDirectory.appendingPathComponent(name)
         guard let img = NSImage(contentsOf: url) else { return nil }
-        thumbCache.setObject(img, forKey: name as NSString)
+        thumbCache.setObject(img, forKey: cacheKey)
         return img
     }
     
     /// 按需加载原图 NSImage（用于右侧预览面板与粘贴回填）
     func loadFullNSImage(for item: ClipboardItem) -> NSImage? {
-        guard let name = item.imageFileName else { return nil }
-        let url = blobsDirectory.appendingPathComponent(name)
+        guard let url = Self.safeBlobURL(fileName: item.imageFileName, in: blobsDirectory) else { return nil }
         return NSImage(contentsOf: url)
     }
     
     /// 按需加载原图 CGImage（用于对接 Vision OCR / 翻译 / 问 AI）
     func loadFullCGImage(for item: ClipboardItem) -> CGImage? {
-        guard let name = item.imageFileName else { return nil }
-        let url = blobsDirectory.appendingPathComponent(name)
+        guard let url = Self.safeBlobURL(fileName: item.imageFileName, in: blobsDirectory) else { return nil }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
@@ -139,8 +182,9 @@ final class ClipboardStore {
         guard !namesToDelete.isEmpty else { return }
         ioQueue.async { [blobsDirectory, fm] in
             for name in namesToDelete {
-                let url = blobsDirectory.appendingPathComponent(name)
-                try? fm.removeItem(at: url)
+                if let url = Self.safeBlobURL(fileName: name, in: blobsDirectory) {
+                    try? fm.removeItem(at: url)
+                }
             }
         }
     }
@@ -151,8 +195,9 @@ final class ClipboardStore {
         guard !namesToDelete.isEmpty else { return }
         ioQueue.sync {
             for name in namesToDelete {
-                let url = blobsDirectory.appendingPathComponent(name)
-                try? fm.removeItem(at: url)
+                if let url = Self.safeBlobURL(fileName: name, in: blobsDirectory) {
+                    try? fm.removeItem(at: url)
+                }
             }
         }
     }
@@ -207,8 +252,8 @@ final class ClipboardStore {
         var bytes: UInt64 = 0
         let names = [item.imageFileName, item.thumbFileName, item.rtfFileName].compactMap { $0 }
         for name in names {
-            let url = blobsDirectory.appendingPathComponent(name)
-            if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+            if let url = Self.safeBlobURL(fileName: name, in: blobsDirectory),
+               let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
                let size = values.fileSize, size > 0 {
                 bytes += UInt64(size)
             }
@@ -254,7 +299,11 @@ final class ClipboardStore {
             return false
         }
         CGImageDestinationAddImage(dest, cgImage, nil)
-        return CGImageDestinationFinalize(dest)
+        let ok = CGImageDestinationFinalize(dest)
+        if ok {
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: url.path)
+        }
+        return ok
     }
     
     private func makeThumbnail(from cgImage: CGImage, maxPixelDimension: CGFloat) -> CGImage? {

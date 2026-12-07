@@ -78,19 +78,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SelectionViewDelegate 
             object: nil
         )
         
-        DistributedNotificationCenter.default().addObserver(
-            self,
-            selector: #selector(openSettings),
-            name: NSNotification.Name("com.snaplite.openSettings"),
-            object: nil
-        )
-        DistributedNotificationCenter.default().addObserver(
-            self,
-            selector: #selector(startCapture),
-            name: NSNotification.Name("com.snaplite.startCapture"),
-            object: nil
-        )
-        
         if CommandLine.arguments.contains("--settings") {
             openSettings()
         }
