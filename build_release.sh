@@ -33,6 +33,7 @@ swiftc -Osize -wmo \
   -framework Cocoa \
   -framework SwiftUI \
   -framework Vision \
+  -framework CoreML \
   -framework Translation \
   -framework Carbon \
   -framework ImageIO \
@@ -76,7 +77,7 @@ pkgbuild \
   --root "$PKG_ROOT" \
   --install-location "/Applications" \
   --identifier "com.snaplite.app" \
-  --version "3.0.0" \
+  --version "3.0.1" \
   "$PKG_OUTPUT"
 
 echo "==> 8. Creating clean compressed distribution archive ($ZIP_OUTPUT, no resource forks)..."

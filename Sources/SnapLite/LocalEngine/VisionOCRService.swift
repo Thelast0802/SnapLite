@@ -1,4 +1,5 @@
 import Vision
+import CoreML
 import CoreGraphics
 import Foundation
 
@@ -12,6 +13,39 @@ final class VisionOCRService: Sendable {
     
     /// 专用后台串行队列，确保所有 OCR 请求有序处理，彻底杜绝 ANE 资源争抢与信号量死锁
     private static let ocrSerialQueue = DispatchQueue(label: "com.snaplite.vision.ocr", qos: .userInitiated)
+    
+    /// 进程级计算设备健康状态：当长驻进程在系统休眠唤醒后触发 ANE E5RT Code 13 时，自动记住切换至 GPU/CPU 高精度通道，避免每次识别重复踩坑
+    private final class EngineHealthState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _bypassDefaultANE: Bool = false
+        
+        var shouldBypassDefaultANE: Bool {
+            lock.lock()
+            let value = _bypassDefaultANE
+            lock.unlock()
+            return value
+        }
+        
+        func setBypassDefaultANE(_ bypass: Bool) {
+            lock.lock()
+            _bypassDefaultANE = bypass
+            lock.unlock()
+        }
+    }
+    
+    private static let engineHealth = EngineHealthState()
+    
+    private enum ComputeBackend: String {
+        case systemDefault = "default"
+        case gpu = "gpu"
+        case cpu = "cpu"
+    }
+    
+    private enum AttemptOutcome {
+        case success([OCRBlock], Int)
+        case skipped(String)
+        case failure(Error, Int)
+    }
     
     /// 预热 Apple Neural Engine 与 Vision 识别模型，开机即载入系统缓存，杜绝首拍冷启动卡顿
     static func warmup() {
@@ -43,57 +77,130 @@ final class VisionOCRService: Sendable {
         return context.makeImage() ?? image
     }
     
-    /// 调用 Vision 框架并在 Apple Neural Engine (ANE) 上执行离线毫秒级文字识别
+    /// 调用 Vision 高精度离线文字识别：严格保持 `.accurate` 中文支持，
+    /// 当长驻进程遇到 ANE E5RT 句柄失效 (Code 13) 时按 Default(ANE) → GPU → CPU 精准兜底，绝不静默降级到不支持中文的 `.fast` 产生乱码。
     static func recognize(cgImage: CGImage) async throws -> [OCRBlock] {
         let cleanImage = normalizeCGImage(cgImage)
         
         return try await withCheckedThrowingContinuation { continuation in
             ocrSerialQueue.async {
-                if let blocks = tryPerformRecognition(image: cleanImage, level: .accurate, usesCorrection: true, languages: ["zh-Hans", "en-US"]) {
-                    continuation.resume(returning: blocks)
-                    return
+                let bypassANE = engineHealth.shouldBypassDefaultANE
+                let attempts: [(backend: ComputeBackend, correction: Bool)] = bypassANE ? [
+                    (.gpu, true),
+                    (.gpu, false),
+                    (.cpu, true),
+                    (.cpu, false),
+                    (.systemDefault, true)
+                ] : [
+                    (.systemDefault, true),
+                    (.gpu, true),
+                    (.gpu, false),
+                    (.cpu, true),
+                    (.cpu, false)
+                ]
+                
+                var defaultANEFailed = false
+                var lastError: Error?
+                
+                for attempt in attempts {
+                    let outcome = tryPerformRecognition(
+                        image: cleanImage,
+                        backend: attempt.backend,
+                        usesCorrection: attempt.correction,
+                        languages: ["zh-Hans", "en-US"]
+                    )
+                    switch outcome {
+                    case .success(let blocks, let elapsedMs):
+                        if defaultANEFailed && attempt.backend != .systemDefault {
+                            engineHealth.setBypassDefaultANE(true)
+                        } else if attempt.backend == .systemDefault && bypassANE {
+                            engineHealth.setBypassDefaultANE(false)
+                        }
+                        DiagnosticLogger.shared.log(
+                            "OCR ok | backend=\(attempt.backend.rawValue) corr=\(attempt.correction) blocks=\(blocks.count) elapsed=\(elapsedMs)ms img=\(cleanImage.width)x\(cleanImage.height)",
+                            category: "OCR"
+                        )
+                        continuation.resume(returning: blocks)
+                        return
+                        
+                    case .skipped(let reason):
+                        DiagnosticLogger.shared.log(
+                            "OCR backend skipped | backend=\(attempt.backend.rawValue) reason=\(reason)",
+                            category: "OCR"
+                        )
+                        
+                    case .failure(let error, let elapsedMs):
+                        lastError = error
+                        if attempt.backend == .systemDefault {
+                            defaultANEFailed = true
+                        }
+                        let nsErr = error as NSError
+                        DiagnosticLogger.shared.logError(
+                            "OCR attempt failed | backend=\(attempt.backend.rawValue) corr=\(attempt.correction) elapsed=\(elapsedMs)ms domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription)",
+                            category: "OCR"
+                        )
+                    }
                 }
                 
-                if let blocks = tryPerformRecognition(image: cleanImage, level: .accurate, usesCorrection: false, languages: ["zh-Hans", "en-US"]) {
-                    continuation.resume(returning: blocks)
-                    return
-                }
-                
-                if let blocks = tryPerformRecognition(image: cleanImage, level: .fast, usesCorrection: false, languages: ["zh-Hans", "en-US"]) {
-                    continuation.resume(returning: blocks)
-                    return
-                }
-                
-                if let blocks = tryPerformRecognition(image: cleanImage, level: .fast, usesCorrection: false, languages: ["en-US"]) {
-                    continuation.resume(returning: blocks)
-                    return
-                }
-                
+                let detail = lastError.map { "（\((($0 as NSError).domain)) code=\((($0 as NSError).code))）" } ?? ""
                 let err = NSError(
                     domain: "com.snaplite.ocr",
                     code: -1,
-                    userInfo: [NSLocalizedDescriptionKey: "系统离线 OCR 识别资产未就绪或被第三方清理工具移除。请在「设置 -> 离线引擎」中点击「一键检查与自愈修复」重新激活。"]
+                    userInfo: [NSLocalizedDescriptionKey: "系统高精度离线 OCR 识别失败\(detail)。请在「设置 -> 离线引擎」中点击「一键检查与自愈修复」或重启简映。"]
                 )
                 continuation.resume(throwing: err)
             }
         }
     }
     
+    private static func resolveComputeDevice(
+        for backend: ComputeBackend,
+        request: VNRecognizeTextRequest
+    ) -> MLComputeDevice? {
+        guard backend != .systemDefault else { return nil }
+        let stageDevices = (try? request.supportedComputeStageDevices)?[.main] ?? []
+        let candidates = stageDevices.isEmpty ? MLComputeDevice.allComputeDevices : stageDevices
+        
+        switch backend {
+        case .gpu:
+            return candidates.first { device in
+                if case .gpu = device { return true }
+                return false
+            }
+        case .cpu:
+            return candidates.first { device in
+                if case .cpu = device { return true }
+                return false
+            }
+        case .systemDefault:
+            return nil
+        }
+    }
+    
     private static func tryPerformRecognition(
         image: CGImage,
-        level: VNRequestTextRecognitionLevel,
+        backend: ComputeBackend,
         usesCorrection: Bool,
         languages: [String]
-    ) -> [OCRBlock]? {
+    ) -> AttemptOutcome {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = level
+        request.recognitionLevel = .accurate
         request.usesLanguageCorrection = usesCorrection
         request.automaticallyDetectsLanguage = false
         request.recognitionLanguages = languages
         
+        if backend != .systemDefault {
+            guard let device = resolveComputeDevice(for: backend, request: request) else {
+                return .skipped("device-unavailable")
+            }
+            request.setComputeDevice(device, for: .main)
+        }
+        
+        let t0 = ProcessInfo.processInfo.systemUptime
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         do {
             try handler.perform([request])
+            let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
             let observations = request.results ?? []
             let blocks = observations.compactMap { obs -> OCRBlock? in
                 guard let top = obs.topCandidates(1).first else { return nil }
@@ -111,9 +218,10 @@ final class VisionOCRService: Sendable {
                 }
                 return b1.boundingBox.midY > b2.boundingBox.midY
             }
-            return sorted
+            return .success(sorted, elapsedMs)
         } catch {
-            return nil
+            let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
+            return .failure(error, elapsedMs)
         }
     }
     
@@ -300,6 +408,7 @@ final class VisionOCRService: Sendable {
     static func testAndRepairEngine() async -> (success: Bool, message: String) {
         return await withCheckedContinuation { continuation in
             ocrSerialQueue.async {
+                engineHealth.setBypassDefaultANE(false)
                 let res = runDiagnosticTest()
                 continuation.resume(returning: res)
             }
@@ -328,16 +437,25 @@ final class VisionOCRService: Sendable {
             return (false, "无法生成测试位图")
         }
         
-        let accurateResult = tryPerformRecognition(image: testImg, level: .accurate, usesCorrection: true, languages: ["zh-Hans", "en-US"])
-        if accurateResult != nil {
+        if case .success(_, let ms) = tryPerformRecognition(image: testImg, backend: .systemDefault, usesCorrection: true, languages: ["zh-Hans", "en-US"]) {
+            engineHealth.setBypassDefaultANE(false)
+            DiagnosticLogger.shared.log("OCR self-test ok | backend=default elapsed=\(ms)ms", category: "OCR")
             return (true, "Apple Neural Engine (ANE) 高精度离线模型运行良好，硬件加速已就绪")
         }
         
-        let fastResult = tryPerformRecognition(image: testImg, level: .fast, usesCorrection: false, languages: ["zh-Hans", "en-US"])
-        if fastResult != nil {
-            return (true, "Vision 内置离线引擎已激活并生效，可稳定进行离线文字提取")
+        if case .success(_, let ms) = tryPerformRecognition(image: testImg, backend: .gpu, usesCorrection: true, languages: ["zh-Hans", "en-US"]) {
+            engineHealth.setBypassDefaultANE(true)
+            DiagnosticLogger.shared.log("OCR self-test ok via GPU fallback | elapsed=\(ms)ms", category: "OCR")
+            return (true, "已自动切换至 Apple GPU 高精度离线模型（绕过 ANE 休眠异常），中英文识别完全正常")
         }
         
-        return (false, "模型资源缺失，建议重启 SnapLite 或检查系统辅助组件")
+        if case .success(_, let ms) = tryPerformRecognition(image: testImg, backend: .cpu, usesCorrection: true, languages: ["zh-Hans", "en-US"]) {
+            engineHealth.setBypassDefaultANE(true)
+            DiagnosticLogger.shared.log("OCR self-test ok via CPU fallback | elapsed=\(ms)ms", category: "OCR")
+            return (true, "已自动切换至 CPU 高精度离线模型（绕过 ANE 休眠异常），中英文识别完全正常")
+        }
+        
+        DiagnosticLogger.shared.logError("OCR self-test failed on all accurate backends (default/gpu/cpu)", category: "OCR")
+        return (false, "高精度离线模型资源异常，建议重启简映或检查系统 Vision 组件")
     }
 }

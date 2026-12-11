@@ -2,12 +2,23 @@ import Cocoa
 
 final class OverlayPanel: NSPanel {
     
+    let selectionView: SelectionView
     private var fallbackGlobalKeyMonitor: Any?
     
     init(screen: NSScreen, backgroundImage: CGImage) {
-        // 核心设计：使用 .nonactivatingPanel 样式且不调用 activateAllWindows！
-        // 在 macOS 多显示器与多桌面 Space 环境下，无需等待系统异步切换激活应用焦点，
-        // 彻底避免异步激活延迟到达导致选区拖拽突然中断，同时在当前鼠标所在屏幕 0 延迟瞬时浮现。
+        let contentBounds = NSRect(origin: .zero, size: screen.frame.size)
+        let selView = SelectionView(
+            frame: contentBounds,
+            screen: screen,
+            backgroundImage: backgroundImage,
+            backingScale: screen.backingScaleFactor
+        )
+        selView.autoresizingMask = [.width, .height]
+        self.selectionView = selView
+        
+        // 核心设计：直接调用 NSWindow 真正的指定构造器 init(contentRect:styleMask:backing:defer:)，
+        // 严禁调用带 screen: 参数的便利构造器（其内部会动态回调子类未实现的 init(contentRect:styleMask:backing:defer:) 导致 SIGTRAP），
+        // 传入完整 screen.frame 即可一次落在目标物理显示器上，同时用独立 CALayer.contents 零拷贝承载 4K 截屏背景。
         super.init(
             contentRect: screen.frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -21,22 +32,33 @@ final class OverlayPanel: NSPanel {
         self.isFloatingPanel = true
         self.becomesKeyOnlyIfNeeded = false
         self.worksWhenModal = true
-        self.isOpaque = false
-        self.backgroundColor = .clear
+        self.isOpaque = true
+        self.backgroundColor = .black
         self.hasShadow = false
         self.ignoresMouseEvents = false
         self.acceptsMouseMovedEvents = true
         self.isReleasedWhenClosed = false
         self.hidesOnDeactivate = false
-        self.setFrame(screen.frame, display: true)
+        self.setFrame(screen.frame, display: false)
         
-        let selectionView = SelectionView(
-            frame: NSRect(origin: .zero, size: screen.frame.size),
-            screen: screen,
-            backgroundImage: backgroundImage,
-            backingScale: screen.backingScaleFactor
-        )
-        self.contentView = selectionView
+        let containerView = NSView(frame: contentBounds)
+        containerView.wantsLayer = true
+        containerView.layer?.isOpaque = true
+        
+        let backgroundView = NSView(frame: contentBounds)
+        backgroundView.autoresizingMask = [.width, .height]
+        backgroundView.wantsLayer = true
+        if let bgLayer = backgroundView.layer {
+            bgLayer.contents = backgroundImage
+            bgLayer.contentsScale = screen.backingScaleFactor
+            bgLayer.contentsGravity = .resize
+            bgLayer.magnificationFilter = .nearest
+            bgLayer.isOpaque = true
+        }
+        
+        containerView.addSubview(backgroundView)
+        containerView.addSubview(selView)
+        self.contentView = containerView
         installFallbackKeyMonitor()
     }
     
@@ -46,9 +68,7 @@ final class OverlayPanel: NSPanel {
         fallbackGlobalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             DispatchQueue.main.async {
                 guard let self = self, self.isVisible, !self.isKeyWindow else { return }
-                if let selView = self.contentView as? SelectionView {
-                    selView.handleKeyEvent(event)
-                }
+                self.selectionView.handleKeyEvent(event)
             }
         }
     }
@@ -70,9 +90,8 @@ final class OverlayPanel: NSPanel {
     
     override func close() {
         removeFallbackKeyMonitor()
-        if let selView = contentView as? SelectionView {
-            selView.delegate = nil
-        }
+        selectionView.delegate = nil
+        selectionView.onFirstDrawComplete = nil
         contentView = nil
         super.close()
     }

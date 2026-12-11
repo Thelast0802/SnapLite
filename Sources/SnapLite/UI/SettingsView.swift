@@ -68,6 +68,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var hasPermission: Bool = CaptureManager.hasScreenCaptureAccess()
     @Published var isAccessibilityTrusted: Bool = AccessibilityManager.isAccessibilityTrusted()
     private var permissionTimer: Timer?
+    private var appIconCache: [String: NSImage] = [:]
     
     // API Key 默认隐藏，点击后仅显示 3 秒即自动隐藏
     @Published var showKey: Bool = false
@@ -491,7 +492,7 @@ final class SettingsViewModel: ObservableObject {
     func startPermissionPolling() {
         refreshPermissions()
         if permissionTimer == nil {
-            permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshPermissions()
                 }
@@ -505,9 +506,14 @@ final class SettingsViewModel: ObservableObject {
     }
     
     func refreshPermissions() {
-        self.hasPermission = CaptureManager.hasScreenCaptureAccess()
+        let newScreenPerm = CaptureManager.hasScreenCaptureAccess()
+        if self.hasPermission != newScreenPerm {
+            self.hasPermission = newScreenPerm
+        }
         let axTrusted = AccessibilityManager.isAccessibilityTrusted()
-        self.isAccessibilityTrusted = axTrusted
+        if self.isAccessibilityTrusted != axTrusted {
+            self.isAccessibilityTrusted = axTrusted
+        }
         if axTrusted {
             GlobalSelectionManager.shared.refreshMonitorsIfTrusted()
         }
@@ -526,10 +532,20 @@ final class SettingsViewModel: ObservableObject {
     }
     
     func getAppIcon(bundleId: String) -> NSImage {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-            return NSWorkspace.shared.icon(forFile: url.path)
+        if let cached = appIconCache[bundleId] {
+            return cached
         }
-        return NSWorkspace.shared.icon(for: .application)
+        let icon: NSImage
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            icon = NSWorkspace.shared.icon(forFile: url.path)
+        } else {
+            icon = NSWorkspace.shared.icon(for: .application)
+        }
+        if appIconCache.count >= 128 {
+            appIconCache.removeAll(keepingCapacity: true)
+        }
+        appIconCache[bundleId] = icon
+        return icon
     }
     
     func getRunningApps() -> [(bundleId: String, name: String)] {

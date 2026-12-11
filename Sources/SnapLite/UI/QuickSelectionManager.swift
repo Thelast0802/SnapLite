@@ -305,7 +305,15 @@ final class GlobalSelectionManager: ObservableObject {
         }
     }
     
-    func refreshMonitorsIfTrusted() {
+    private var hasInstalledMonitors: Bool {
+        globalMouseUpMonitor != nil
+            && localMouseUpMonitor != nil
+            && globalMouseDownMonitor != nil
+            && localMouseDownMonitor != nil
+    }
+    
+    func refreshMonitorsIfTrusted(force: Bool = false) {
+        guard force || !hasInstalledMonitors else { return }
         if AccessibilityManager.isAccessibilityTrusted() {
             setup()
         }

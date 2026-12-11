@@ -19,6 +19,7 @@ final class ClipboardManager: ObservableObject {
     private var pollTimer: Timer?
     private var lastChangeCount: Int
     private var memoryPollTick: Int = 0
+    private var isRefreshingMemoryMetrics: Bool = false
     private var lastAutoClearTime: TimeInterval = 0
     private var hasPerformedQuitCleanup: Bool = false
     
@@ -67,8 +68,8 @@ final class ClipboardManager: ObservableObject {
                 guard let self = self else { return }
                 self.checkPasteboardChanges()
                 self.memoryPollTick += 1
-                // 每 ~2.1 秒巡检一次实时物理内存与剪贴板空间占用
-                if self.memoryPollTick >= 6 {
+                // 每 ~5.25 秒在后台队列巡检一次实时物理内存与剪贴板空间占用，避免高频触发主线程重绘
+                if self.memoryPollTick >= 15 {
                     self.memoryPollTick = 0
                     self.refreshMemoryMetrics(triggerAutoClear: true)
                 }
@@ -367,21 +368,40 @@ final class ClipboardManager: ObservableObject {
         }
     }
     
-    /// 刷新当前进程实时物理内存占用与剪贴板历史总占用，必要时执行超限自动清理
+    /// 刷新当前进程实时物理内存占用与剪贴板历史总占用（磁盘扫描在后台队列执行，绝不阻塞主线程）
     func refreshMemoryMetrics(triggerAutoClear: Bool = false) {
+        guard !isRefreshingMemoryMetrics else { return }
+        isRefreshingMemoryMetrics = true
+        
         let procBytes = ClipboardStore.currentProcessMemoryBytes()
-        let diskBytes = store.totalDiskUsageBytes()
         var textBytes: UInt64 = 0
         for item in items {
             if let t = item.text { textBytes += UInt64(t.utf8.count) }
             if let ocr = item.ocrText { textBytes += UInt64(ocr.utf8.count) }
         }
         
-        self.currentProcessMemoryBytes = procBytes
-        self.clipboardStorageBytes = diskBytes + textBytes
-        
-        if triggerAutoClear {
-            enforceMemoryLimitIfNeeded()
+        store.totalDiskUsageBytesAsync { [weak self] diskBytes in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isRefreshingMemoryMetrics = false
+                
+                // 仅在物理内存波动 >= 1 MB 或首次采样时发布，避免无意义触发 SwiftUI 刷新
+                let procDelta = procBytes >= self.currentProcessMemoryBytes
+                    ? (procBytes - self.currentProcessMemoryBytes)
+                    : (self.currentProcessMemoryBytes - procBytes)
+                if self.currentProcessMemoryBytes == 0 || procDelta >= 1_048_576 {
+                    self.currentProcessMemoryBytes = procBytes
+                }
+                
+                let newStorageBytes = diskBytes + textBytes
+                if self.clipboardStorageBytes != newStorageBytes {
+                    self.clipboardStorageBytes = newStorageBytes
+                }
+                
+                if triggerAutoClear {
+                    self.enforceMemoryLimitIfNeeded()
+                }
+            }
         }
     }
     

@@ -412,10 +412,12 @@ struct DetectedWindowInfo: Sendable {
 
 final class SelectionView: NSView {
     weak var delegate: SelectionViewDelegate?
+    var onFirstDrawComplete: ((TimeInterval) -> Void)?
     
     private let targetScreen: NSScreen
     private let backgroundImage: CGImage
     private let backingScale: CGFloat
+    private var hasReportedFirstDraw = false
     
     private var isDragging = false
     private var hasDragged = false
@@ -507,6 +509,7 @@ final class SelectionView: NSView {
         self.backingScale = backingScale
         super.init(frame: frame)
         wantsLayer = true
+        layer?.isOpaque = false
         
         // 将耗时的窗口列表枚举移至后台线程执行，彻底杜绝闲置后冷启动阻塞主线程导致选区卡顿/中断
         let screenFrame = screen.frame
@@ -594,6 +597,10 @@ final class SelectionView: NSView {
                 self.needsDisplay = true
             }
         }
+    }
+    
+    override var isOpaque: Bool {
+        return false
     }
     
     override var acceptsFirstResponder: Bool {
@@ -954,12 +961,7 @@ final class SelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         
-        // 零拷贝直接硬件绘制 CGImage，彻底移除 4K/5K 全屏 NSBitmapImageRep 同步解码卡顿
-        context.saveGState()
-        context.interpolationQuality = .none
-        context.draw(backgroundImage, in: bounds)
-        context.restoreGState()
-        
+        // 4K/5K 截屏背景已由底层独立 CALayer.contents 零拷贝 GPU 直出，此处仅绘制轻量遮罩、选区框、标注与放大镜
         context.saveGState()
         context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.22))
         
@@ -1021,6 +1023,14 @@ final class SelectionView: NSView {
             if mouseLocation != .zero && inPlaceOverlayView == nil {
                 drawMagnifierLoupe(context: context, at: mouseLocation)
             }
+        }
+        
+        if !hasReportedFirstDraw {
+            hasReportedFirstDraw = true
+            let completedAt = ProcessInfo.processInfo.systemUptime
+            let cb = onFirstDrawComplete
+            onFirstDrawComplete = nil
+            cb?(completedAt)
         }
     }
     

@@ -147,7 +147,7 @@ final class HotKeyManager: ObservableObject {
             DiagnosticLogger.shared.log("Rebuilding global hotkeys after system wake/screen change", category: "HotKey")
             self.rebuildAllRegistrations()
             Task { @MainActor in
-                GlobalSelectionManager.shared.refreshMonitorsIfTrusted()
+                GlobalSelectionManager.shared.refreshMonitorsIfTrusted(force: true)
             }
         }
         pendingReregisterWorkItem = item
@@ -341,7 +341,8 @@ final class HotKeyManager: ObservableObject {
             let callback = rt.handler
             self.slots[slot] = rt
             
-            DiagnosticLogger.shared.log("HotKey fired: slot=\(slot)", category: "HotKey")
+            let lagMs = eventTimestamp > 0 ? max(0, Int((now - eventTimestamp) * 1000)) : -1
+            DiagnosticLogger.shared.log("HotKey fired: slot=\(slot) lag=\(lagMs)ms", category: "HotKey")
             callback?()
             
             if var updated = self.slots[slot] {
@@ -351,11 +352,9 @@ final class HotKeyManager: ObservableObject {
             }
         }
         
-        if Thread.isMainThread {
-            execute()
-        } else {
-            DispatchQueue.main.async(execute: execute)
-        }
+        // 始终异步派发到下一轮主队列 RunLoop，立刻向 Carbon HIToolbox 返回 noErr，
+        // 避免在 Carbon EventHandlerUPP 回调栈内同步调用截屏与 WindowServer 窗口上屏导致焦点/事件派发阻塞
+        DispatchQueue.main.async(execute: execute)
     }
     
     private func matchesConfiguredHotKey(event: NSEvent, expectedKeyCode: UInt32, expectedCarbonMods: UInt32) -> Bool {

@@ -235,8 +235,22 @@ final class ClipboardStore {
     
     /// 计算剪贴板历史目录当前占用的总字节数
     func totalDiskUsageBytes() -> UInt64 {
+        Self.computeDirectoryBytes(at: rootDirectory)
+    }
+    
+    /// 后台异步计算剪贴板历史目录总字节数，避免 FileManager.enumerator 阻塞主线程
+    func totalDiskUsageBytesAsync(completion: @escaping @Sendable (UInt64) -> Void) {
+        let dir = rootDirectory
+        ioQueue.async {
+            let total = Self.computeDirectoryBytes(at: dir)
+            completion(total)
+        }
+    }
+    
+    private static func computeDirectoryBytes(at directory: URL) -> UInt64 {
+        let localFM = FileManager()
         var totalBytes: UInt64 = 0
-        if let enumerator = fm.enumerator(at: rootDirectory, includingPropertiesForKeys: [.fileSizeKey]) {
+        if let enumerator = localFM.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey]) {
             for case let fileURL as URL in enumerator {
                 if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
                    let size = values.fileSize, size > 0 {

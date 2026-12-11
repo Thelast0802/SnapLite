@@ -7,7 +7,7 @@ extension Notification.Name {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, SelectionViewDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, SelectionViewDelegate {
     
     static var shared: AppDelegate? {
         NSApp.delegate as? AppDelegate
@@ -308,8 +308,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SelectionViewDelegate 
         
         // 防中断核心保护：若当前截屏面板刚打开 (< 0.55s) 或用户正在拖拽/标注/原位翻译中，绝不暴力关闭重建
         if let existingPanel = overlayPanel, existingPanel.isVisible {
-            let selView = existingPanel.contentView as? SelectionView
-            if (now - lastCaptureStartTime < 0.55) || (selView?.isInteracting == true) {
+            let selView = existingPanel.selectionView
+            if (now - lastCaptureStartTime < 0.55) || selView.isInteracting {
                 existingPanel.orderFrontRegardless()
                 existingPanel.makeKey()
                 return
@@ -331,36 +331,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SelectionViewDelegate 
         
         // 精准定位当前鼠标光标所在的物理显示器（支持多屏无缝切换）
         let mouseLoc = NSEvent.mouseLocation
-        let targetScreen = NSScreen.screens.first { NSMouseInRect(mouseLoc, $0.frame, false) }
-            ?? NSScreen.screens.first { $0.frame.contains(mouseLoc) }
+        let allScreens = NSScreen.screens
+        let targetScreen = allScreens.first { NSMouseInRect(mouseLoc, $0.frame, false) }
+            ?? allScreens.first { $0.frame.contains(mouseLoc) }
             ?? NSScreen.main
-            ?? NSScreen.screens[0]
+            ?? allScreens[0]
+        let screenIdx = allScreens.firstIndex(of: targetScreen) ?? -1
+        let screenName = targetScreen.localizedName
         
+        let tCaptureStart = ProcessInfo.processInfo.systemUptime
         guard let screenImage = CaptureManager.captureScreen(targetScreen) else {
-            DiagnosticLogger.shared.logError("CGDisplayCreateImage returned nil for screen \(targetScreen.frame)", category: "Capture")
+            DiagnosticLogger.shared.logError("CGDisplayCreateImage returned nil for screen #\(screenIdx)(\(screenName)) \(targetScreen.frame)", category: "Capture")
             let alert = NSAlert()
             alert.messageText = "截屏失败"
             alert.informativeText = "无法获取当前显示器图像，请检查屏幕权限设置。"
             alert.runModal()
             return
         }
-        
-        DiagnosticLogger.shared.log("Captured screen \(screenImage.width)x\(screenImage.height), presenting overlay", category: "Capture")
+        let tAfterCapture = ProcessInfo.processInfo.systemUptime
+        let captureMs = Int((tAfterCapture - tCaptureStart) * 1000)
         
         let panel = OverlayPanel(screen: targetScreen, backgroundImage: screenImage)
-        if let selView = panel.contentView as? SelectionView {
-            selView.delegate = self
-        }
-        self.overlayPanel = panel
-        self.lastCaptureStartTime = ProcessInfo.processInfo.systemUptime
+        panel.selectionView.delegate = self
+        let tAfterPanelInit = ProcessInfo.processInfo.systemUptime
+        let initMs = Int((tAfterPanelInit - tAfterCapture) * 1000)
         
-        // 严格发挥 .nonactivatingPanel 零激活特性：不调用 activateAllWindows，
-        // 彻底避免异步激活抢焦点或拉起其他 Space 的设置窗口导致用户首次拖拽选区中断
-        panel.makeKeyAndOrderFront(nil)
-        panel.orderFrontRegardless()
-        if let selView = panel.contentView {
-            panel.makeFirstResponder(selView)
+        self.overlayPanel = panel
+        self.lastCaptureStartTime = tAfterPanelInit
+        
+        let imgW = screenImage.width
+        let imgH = screenImage.height
+        panel.selectionView.onFirstDrawComplete = { drawDoneUptime in
+            let firstDrawMs = Int((drawDoneUptime - tAfterPanelInit) * 1000)
+            let totalMs = Int((drawDoneUptime - now) * 1000)
+            DiagnosticLogger.shared.log(
+                "Overlay first draw | screen=#\(screenIdx)(\(screenName)) \(imgW)x\(imgH) capture=\(captureMs)ms init=\(initMs)ms draw=\(firstDrawMs)ms total=\(totalMs)ms",
+                category: "Capture"
+            )
         }
+        
+        // 严格发挥 .nonactivatingPanel 零激活特性：单次 orderFrontRegardless + makeKey 避免双次 OrderWindowGroup RPC 竞争
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        panel.makeFirstResponder(panel.selectionView)
+        
+        let tAfterOrder = ProcessInfo.processInfo.systemUptime
+        let orderMs = Int((tAfterOrder - tAfterPanelInit) * 1000)
+        DiagnosticLogger.shared.log(
+            "Captured screen #\(screenIdx)(\(screenName)) \(imgW)x\(imgH) | capture=\(captureMs)ms init=\(initMs)ms order=\(orderMs)ms",
+            category: "Capture"
+        )
     }
     
     func selectionViewDidCancel(_ view: SelectionView) {
@@ -593,12 +613,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SelectionViewDelegate 
             y: sf.midY - win.frame.height / 2
         ))
         win.isReleasedWhenClosed = false
+        win.delegate = self
         win.acceptsMouseMovedEvents = true
         win.contentView = NSHostingView(rootView: SettingsView())
         
         self.settingsWindow = win
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+    
+    func windowWillClose(_ notification: Notification) {
+        guard let closedWindow = notification.object as? NSWindow,
+              closedWindow === settingsWindow else { return }
+        // 窗口关闭后立即卸载 SwiftUI NSHostingView（触发 .onDisappear 停掉权限轮询定时器，
+        // 彻底释放隐藏窗口与图标渲染资源，杜绝闲置后台主线程与外接屏重绘开销）
+        closedWindow.delegate = nil
+        closedWindow.contentView = nil
+        settingsWindow = nil
     }
     
     @objc func openOnboardingGuide() {
@@ -630,7 +661,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SelectionViewDelegate 
         clipboardPanel?.close()
         overlayPanel?.close()
         hudPanel?.close()
+        settingsWindow?.delegate = nil
+        settingsWindow?.contentView = nil
         settingsWindow?.close()
+        settingsWindow = nil
         NSApp.terminate(nil)
     }
 }

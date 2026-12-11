@@ -1,6 +1,6 @@
-# 简映 (SnapLite) GUI 界面设计规范与底层接口契约文档 (v3.0.0)
+# 简映 (SnapLite) GUI 界面设计规范与底层接口契约文档 (v3.0.1)
 
-> **文档版本**: v3.0.0（同步日期：2026-12-06）  
+> **文档版本**: v3.0.1（同步日期：2026-12-11）  
 > **应用名称**: **简映**（`CFBundleDisplayName = 简映`，Bundle ID 保持 `com.snaplite.app`，内部可执行文件 `SnapLite`，现有 `AppIcon.icns` / `AppIcon.png` 保持不变）  
 > **适用对象**: 负责「简映」界面迭代、交互优化、功能扩展与稳定性维护的开发 Agent 及工程师。  
 > **工程目录**: 仓库根目录 (`./`)  
@@ -43,7 +43,7 @@ Sources/SnapLite/
 ├── Capture/
 │   ├── CaptureManager.swift            # 屏幕录制权限真实双重校验、二进制指纹 TCC 自动清理、屏幕捕获与裁剪
 │   ├── AccessibilityManager.swift      # 辅助功能权限真实校验与 tccutil 重置引导
-│   ├── OverlayPanel.swift              # 非激活零延迟全屏截屏面板 + 非激活态全局按键兜底
+│   ├── OverlayPanel.swift              # 非激活零延迟全屏截屏面板（独立 GPU 零拷贝 CALayer.contents 背景层 + 非激活态全局按键兜底）
 │   ├── SelectionView.swift             # 选区交互、智能窗口吸附、9×9 放大镜、安全字体缓存、标注栏、OCR 悬停二级栏、原位翻译层
 │   ├── AnnotationModel.swift           # 5 工具轻量标注模型与 CoreGraphics Retina 无损合成器
 │   └── InputTextReplacer.swift         # 划词来源上下文、选区屏幕坐标解析（原生 + 浏览器 TextMarker）、三级零剪贴板替换引擎
@@ -58,7 +58,7 @@ Sources/SnapLite/
 │   ├── OpenAIClient.swift              # OpenAI 兼容 SSE 流式请求客户端
 │   └── ImageEncoder.swift              # CGImage 硬件缩放压缩（最大 1536px JPEG）与 Base64 Data URL 编码
 ├── LocalEngine/
-│   ├── VisionOCRService.swift          # 串行队列 Vision ANE 四级降级识别 + <0.05ms 纯几何智能段落排版 + 自检修复
+│   ├── VisionOCRService.swift          # 串行队列 Vision 高精度多设备兜底 (ANE → GPU → CPU) + <0.05ms 纯几何智能段落排版 + 自检修复
 │   └── LocalTranslationBridge.swift    # 免 Key 双源翻译（Google 优先 / MyMemory 备选）+ 智能中英混杂保留 + AI 逐行空间对齐翻译
 └── UI/
     ├── DesignTokens.swift              # FClash Bento 浅/深色自适应色板与核心自定义组件库
@@ -316,7 +316,7 @@ flowchart TD
 // 开机预热 Apple Neural Engine
 VisionOCRService.warmup()
 
-// 识别 CGImage（四级自动降级，自动 sRGB 标准化，串行队列防 ANE 争抢）
+// 识别 CGImage（严格保持 .accurate 中文精度，按 Default ANE → GPU → CPU 自动容错，自动 sRGB 标准化，串行队列防 ANE 争抢）
 let blocks: [OCRBlock] = try await VisionOCRService.recognize(cgImage: cgImage)
 
 // < 0.05ms 纯几何智能排版（同行碎片合并 + 宽栏间距保留 + 折行自然段自动拼接）

@@ -51,7 +51,7 @@
 </p>
 
 ### 3. Apple Vision ANE 离线 OCR & 悬停直复制
-基于 Apple Neural Engine 硬件直驱与串行队列四级降级容错，**100% 本地离线识别、隐私不上传**，内置 `< 0.05ms` 纯几何智能段落排版重构：
+基于 Apple Neural Engine 硬件直驱与 `.accurate` 高精度多计算设备容错（Default ANE → Apple GPU → CPU，绝不降级至不支持中文的 `.fast` 模式），**100% 本地离线识别、隐私不上传**，内置 `< 0.05ms` 纯几何智能段落排版重构：
 - 支持在设置中选择默认行为（`提取并展开浮窗` 或 `直接提取并复制文本`）。
 - 鼠标悬停在 `提取文字` 按钮 `0.14s` 自动滑出互补二级按钮（亦支持快捷键 `O` / `⇧O`），静默提取后在选区旁轻提示退场，不打断思路。
 
@@ -117,8 +117,8 @@
 
 ### 方式一：直接下载安装包（推荐）
 前往右侧 [**Releases**](https://github.com/Thelast0802/SnapLite/releases/latest) 页面下载最新版本（仅约 **1.7 MB**）：
-- **`SnapLite-v3.0.0-arm64.pkg`**：双击按向导一键安装至 `/Applications/简映.app`。
-- **`SnapLite-v3.0.0-arm64.zip`**：解压后将 `简映.app` 拖入「应用程序」文件夹即可。
+- **`SnapLite-v3.0.1-arm64.pkg`**：双击按向导一键安装至 `/Applications/简映.app`。
+- **`SnapLite-v3.0.1-arm64.zip`**：解压后将 `简映.app` 拖入「应用程序」文件夹即可。
 
 > **首次打开提示**：由于开源版采用本地 Ad-hoc 签名（未接入付费 Apple Developer 公证），若系统提示「无法验证开发者」，请前往 **系统设置 → 隐私与安全性** 点击「仍要打开」，或在终端执行 `xattr -cr /Applications/简映.app`。
 
