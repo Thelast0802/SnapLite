@@ -1,5 +1,6 @@
 import Cocoa
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension Notification.Name {
     static let openSnapLiteSettings = Notification.Name("SnapLite_OpenSettings")
@@ -20,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
     private var toastPanel: NSPanel?
     private var toastDismissWorkItem: DispatchWorkItem?
     private var settingsWindow: NSWindow?
+    private var activeSavePanel: NSSavePanel?
     
     // 持久保活令牌，彻底禁止 macOS 对后台菜单栏应用启用 App Nap 休眠，杜绝快捷键冷启动延迟
     private var appNapActivityToken: NSObjectProtocol?
@@ -396,6 +398,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         case .copy:
             CaptureManager.copyToPasteboard(image: cropImage)
             
+        case .save:
+            DispatchQueue.main.async { [weak self] in
+                self?.presentSaveImagePanel(image: cropImage, near: selectionScreenRect)
+            }
+            
         case .ocr:
             showHUD(near: selectionScreenRect, placement: .besideSelection) { [weak self] in
                 OCRResultView(image: cropImage) {
@@ -417,6 +424,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
             showHUD(near: selectionScreenRect, placement: .besideSelection) { [weak self] in
                 AskAIView(image: cropImage) {
                     self?.closeHUD()
+                }
+            }
+        }
+    }
+    
+    /// 弹出系统原生保存面板，将当前截图（含标注）无损保存至用户选择的本地文件夹
+    private func presentSaveImagePanel(image: CGImage, near selectionRect: CGRect) {
+        activeSavePanel?.close()
+        activeSavePanel = nil
+        
+        let panel = NSSavePanel()
+        panel.title = "保存截图"
+        panel.message = "选择保存位置与文件名（支持 PNG / JPEG）"
+        panel.prompt = "保存"
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [.png, .jpeg]
+        panel.allowsOtherFileTypes = false
+        panel.nameFieldStringValue = CaptureManager.defaultScreenshotFileName()
+        
+        let lastDirKey = "SnapLite_LastSaveDirectory"
+        var isDir: ObjCBool = false
+        if let savedPath = UserDefaults.standard.string(forKey: lastDirKey),
+           FileManager.default.fileExists(atPath: savedPath, isDirectory: &isDir),
+           isDir.boolValue {
+            panel.directoryURL = URL(fileURLWithPath: savedPath, isDirectory: true)
+        } else if let desktopURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first {
+            panel.directoryURL = desktopURL
+        }
+        
+        self.activeSavePanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.level = .modalPanel
+        
+        panel.begin { [weak self] response in
+            Task { @MainActor [weak self] in
+                self?.activeSavePanel = nil
+                guard response == .OK, let targetURL = panel.url else { return }
+                
+                let dirPath = targetURL.deletingLastPathComponent().path
+                UserDefaults.standard.set(dirPath, forKey: lastDirKey)
+                
+                let fileName = targetURL.lastPathComponent
+                let ext = targetURL.pathExtension.lowercased()
+                let imgW = image.width
+                let imgH = image.height
+                
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try CaptureManager.saveImage(image, to: targetURL)
+                    }.value
+                    DiagnosticLogger.shared.log(
+                        "Saved screenshot \(imgW)x\(imgH) format=\(ext.isEmpty ? "png" : ext)",
+                        category: "Capture"
+                    )
+                    self?.showFloatingToast(
+                        message: "已保存截图：\(fileName)",
+                        isSuccess: true,
+                        near: selectionRect
+                    )
+                } catch {
+                    DiagnosticLogger.shared.logError(
+                        "Save screenshot failed: \(error.localizedDescription)",
+                        category: "Capture"
+                    )
+                    self?.showFloatingToast(
+                        message: "保存失败：\(error.localizedDescription)",
+                        isSuccess: false,
+                        near: selectionRect
+                    )
                 }
             }
         }
@@ -661,6 +738,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         clipboardPanel?.close()
         overlayPanel?.close()
         hudPanel?.close()
+        activeSavePanel?.close()
+        activeSavePanel = nil
         settingsWindow?.delegate = nil
         settingsWindow?.contentView = nil
         settingsWindow?.close()

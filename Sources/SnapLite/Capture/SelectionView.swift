@@ -82,6 +82,7 @@ protocol SelectionViewDelegate: AnyObject {
 
 enum SelectionAction {
     case copy
+    case save
     case ocr
     case ocrCopyDirectly
     case translate
@@ -431,6 +432,12 @@ final class SelectionView: NSView {
     private var actionToolbar: NSView?
     private var annotationToolbar: NSView?
     private var annotateToggleButton: SnapToolbarButton?
+    private var copyToolbarButton: SnapToolbarButton?
+    private var copyHoverMenuView: NSView?
+    private var copyHoverShowWorkItem: DispatchWorkItem?
+    private var copyHoverHideWorkItem: DispatchWorkItem?
+    private var isHoveringCopyTrigger: Bool = false
+    private var isHoveringCopySubmenu: Bool = false
     private var ocrToolbarButton: SnapToolbarButton?
     private var ocrHoverMenuView: NSView?
     private var ocrHoverShowWorkItem: DispatchWorkItem?
@@ -439,9 +446,9 @@ final class SelectionView: NSView {
     private var isHoveringOCRSubmenu: Bool = false
     private var trackingAreaRef: NSTrackingArea?
     
-    // 轻量标记模式状态
+    // 轻量标记模式状态（默认使用矩形框选工具）
     private var isAnnotationMode: Bool = false
-    private var activeAnnotationTool: AnnotationTool = .pen
+    private var activeAnnotationTool: AnnotationTool = .rectangle
     private var activeAnnotationColor: AnnotationColor = .red
     private var activeAnnotationStroke: AnnotationStrokeWidth = .medium
     private var annotations: [AnnotationItem] = []
@@ -640,6 +647,7 @@ final class SelectionView: NSView {
     private func isPointInAnyToolbar(_ point: CGPoint) -> Bool {
         if let tb = actionToolbar, tb.frame.contains(point) { return true }
         if let atb = annotationToolbar, atb.frame.contains(point) { return true }
+        if let copySub = copyHoverMenuView, copySub.frame.contains(point) { return true }
         if let ocrSub = ocrHoverMenuView, ocrSub.frame.contains(point) { return true }
         if let itb = inPlaceToolbar, itb.frame.contains(point) { return true }
         return false
@@ -686,6 +694,15 @@ final class SelectionView: NSView {
             return false
         }
         
+        // ⌘S 保存当前选区截图到本地文件夹
+        if mods == .command && event.keyCode == 1 {
+            if currentRect != nil {
+                onSaveClicked()
+                return true
+            }
+            return false
+        }
+        
         // 未按下 Command/Control/Option 时的单键快捷键
         guard mods.isEmpty else { return false }
         
@@ -702,6 +719,8 @@ final class SelectionView: NSView {
             return true
         case 8: // C
             if currentRect != nil { onCopyClicked(); return true }
+        case 1: // S (保存截图到本地)
+            if currentRect != nil { onSaveClicked(); return true }
         case 2: // D (Draw / 标注切换)
             if currentRect != nil && inPlaceOverlayView == nil {
                 onToggleAnnotationModeClicked()
@@ -781,6 +800,10 @@ final class SelectionView: NSView {
             return
         }
         if let atb = annotationToolbar, atb.frame.contains(point) {
+            super.mouseDown(with: event)
+            return
+        }
+        if let copySub = copyHoverMenuView, copySub.frame.contains(point) {
             super.mouseDown(with: event)
             return
         }
@@ -1335,7 +1358,12 @@ final class SelectionView: NSView {
         stack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
         stack.alignment = .centerY
         
-        let copyBtn = makeToolbarButton(title: "复制", icon: "doc.on.doc", action: #selector(onCopyClicked), shortcutHint: "↵")
+        let copyBtn = makeToolbarButton(title: "复制", icon: "doc.on.doc", action: #selector(onCopyClicked), shortcutHint: nil)
+        copyBtn.toolTip = "复制截图 (↵ / C) · 悬停可保存到本地 (S)"
+        copyBtn.onHoverChanged = { [weak self] entering in
+            self?.handleCopyTriggerHoverChanged(entering)
+        }
+        self.copyToolbarButton = copyBtn
         let annotateBtn = makeToolbarButton(title: "标注", icon: "pencil.tip.crop.circle", action: #selector(onToggleAnnotationModeClicked), shortcutHint: "D")
         annotateBtn.isActiveTool = isAnnotationMode
         self.annotateToggleButton = annotateBtn
@@ -1508,11 +1536,119 @@ final class SelectionView: NSView {
         annotationToolbar = nil
     }
     
+    // MARK: - 「复制」悬停延展二级下拉按钮（零新增主栏按钮，悬停滑出「保存」到本地文件夹）
+    
+    private func handleCopyTriggerHoverChanged(_ entering: Bool) {
+        isHoveringCopyTrigger = entering
+        if entering {
+            hideOCRHoverSubmenu()
+            copyHoverHideWorkItem?.cancel()
+            copyHoverHideWorkItem = nil
+            guard copyHoverMenuView == nil else { return }
+            copyHoverShowWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self, self.isHoveringCopyTrigger, self.actionToolbar != nil else { return }
+                self.showCopyHoverSubmenu()
+            }
+            copyHoverShowWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: item)
+        } else {
+            copyHoverShowWorkItem?.cancel()
+            copyHoverShowWorkItem = nil
+            scheduleHideCopyHoverSubmenu()
+        }
+    }
+    
+    private func handleCopySubmenuHoverChanged(_ entering: Bool) {
+        isHoveringCopySubmenu = entering
+        if entering {
+            copyHoverHideWorkItem?.cancel()
+            copyHoverHideWorkItem = nil
+        } else {
+            scheduleHideCopyHoverSubmenu()
+        }
+    }
+    
+    private func scheduleHideCopyHoverSubmenu() {
+        copyHoverHideWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if !self.isHoveringCopyTrigger && !self.isHoveringCopySubmenu {
+                self.hideCopyHoverSubmenu()
+            }
+        }
+        copyHoverHideWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: item)
+    }
+    
+    private func showCopyHoverSubmenu() {
+        hideCopyHoverSubmenu()
+        hideOCRHoverSubmenu()
+        guard let mainBar = actionToolbar, let copyBtn = copyToolbarButton else { return }
+        
+        let subBtn = makeToolbarButton(title: "保存", icon: "square.and.arrow.down", action: #selector(onSaveClicked), shortcutHint: nil)
+        subBtn.toolTip = "将当前截图（含标注）保存至本地文件夹 (快捷键: S / ⌘S)"
+        subBtn.onHoverChanged = { [weak self] entering in
+            self?.handleCopySubmenuHoverChanged(entering)
+        }
+        
+        let stack = NSStackView(views: [subBtn])
+        stack.orientation = .horizontal
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+        stack.alignment = .centerY
+        
+        let (container, fittingSize) = makeFloatingBarShell(stack: stack, cornerRadius: 11)
+        
+        // 将二级下拉按钮水平居中对齐到「复制」按钮，并智能避开二级标注栏与屏幕上下边界
+        let copyBtnRectInSelf = copyBtn.convert(copyBtn.bounds, to: self)
+        var subX = copyBtnRectInSelf.midX - fittingSize.width / 2.0
+        subX = min(max(10, subX), max(10, bounds.width - fittingSize.width - 10))
+        
+        let belowMainY = mainBar.frame.minY - fittingSize.height - 5
+        let aboveMainY = mainBar.frame.maxY + 5
+        
+        let annotationIsBelowMain: Bool = {
+            guard let atb = annotationToolbar else { return false }
+            return atb.frame.maxY <= mainBar.frame.minY + 4
+        }()
+        
+        var subY: CGFloat
+        if !annotationIsBelowMain && belowMainY >= 10 {
+            subY = belowMainY
+        } else if aboveMainY + fittingSize.height <= bounds.height - 10 {
+            subY = aboveMainY
+        } else {
+            subY = min(max(10, belowMainY), bounds.height - fittingSize.height - 10)
+        }
+        
+        container.frame = CGRect(x: subX, y: subY, width: fittingSize.width, height: fittingSize.height)
+        container.alphaValue = 0
+        addSubview(container)
+        self.copyHoverMenuView = container
+        
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            container.animator().alphaValue = 1.0
+        }
+    }
+    
+    private func hideCopyHoverSubmenu() {
+        copyHoverShowWorkItem?.cancel()
+        copyHoverShowWorkItem = nil
+        copyHoverHideWorkItem?.cancel()
+        copyHoverHideWorkItem = nil
+        isHoveringCopySubmenu = false
+        copyHoverMenuView?.removeFromSuperview()
+        copyHoverMenuView = nil
+    }
+    
     // MARK: - 「提取文字」悬停延展二级下拉按钮（零新增主栏按钮，随时切换直接复制 / 展开浮窗）
     
     private func handleOCRTriggerHoverChanged(_ entering: Bool) {
         isHoveringOCRTrigger = entering
         if entering {
+            hideCopyHoverSubmenu()
             ocrHoverHideWorkItem?.cancel()
             ocrHoverHideWorkItem = nil
             guard ocrHoverMenuView == nil else { return }
@@ -1554,6 +1690,7 @@ final class SelectionView: NSView {
     
     private func showOCRHoverSubmenu() {
         hideOCRHoverSubmenu()
+        hideCopyHoverSubmenu()
         guard let mainBar = actionToolbar, let ocrBtn = ocrToolbarButton else { return }
         
         let isDirectCopyDefault = (AIConfig.shared.ocrDefaultAction == .copyDirectly)
@@ -1621,11 +1758,14 @@ final class SelectionView: NSView {
     }
     
     private func hideToolbar() {
+        hideCopyHoverSubmenu()
         hideOCRHoverSubmenu()
         hideAnnotationToolbar()
         actionToolbar?.removeFromSuperview()
         actionToolbar = nil
         annotateToggleButton = nil
+        copyToolbarButton = nil
+        isHoveringCopyTrigger = false
         ocrToolbarButton = nil
         isHoveringOCRTrigger = false
         updateAppropriateCursor()
@@ -1633,6 +1773,7 @@ final class SelectionView: NSView {
     
     @objc private func onToggleAnnotationModeClicked() {
         guard let rect = currentRect else { return }
+        hideCopyHoverSubmenu()
         hideOCRHoverSubmenu()
         isAnnotationMode.toggle()
         annotateToggleButton?.isActiveTool = isAnnotationMode
@@ -1801,7 +1942,15 @@ final class SelectionView: NSView {
     @objc private func onCopyClicked() {
         // 复制截图默认将用户绘制的高清标注无损合成到剪贴板图片中
         guard let cropped = getCroppedImage(includeAnnotations: true), let rect = currentRect else { return }
+        hideCopyHoverSubmenu()
         delegate?.selectionView(self, didAction: .copy, cropImage: cropped, selectionScreenRect: globalScreenRect(for: rect))
+    }
+    
+    @objc private func onSaveClicked() {
+        // 保存截图默认将用户绘制的高清标注无损合成到导出图片中
+        guard let cropped = getCroppedImage(includeAnnotations: true), let rect = currentRect else { return }
+        hideCopyHoverSubmenu()
+        delegate?.selectionView(self, didAction: .save, cropImage: cropped, selectionScreenRect: globalScreenRect(for: rect))
     }
     
     @objc private func onOCRClicked() {

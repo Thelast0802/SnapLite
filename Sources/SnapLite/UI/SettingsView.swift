@@ -3353,7 +3353,9 @@ struct SettingsView: View {
                     
                     shortcutRow(title: "复制当前选区图片并退出", desc: "框选或标注完毕后直接敲击回车，将高清截图写入剪贴板", key: "↩ Return", isFeatured: true)
                     Divider().opacity(0.35)
-                    shortcutRow(title: "开启 / 关闭截图轻量标注", desc: "展开画笔(1)、荧光笔(2)、箭头(3)、直线(4)、矩形框(5)，支持 ⌘Z 撤销", key: "D")
+                    shortcutRow(title: "保存当前选区图片到本地", desc: "悬停「复制」按钮点击「保存」或按 S / ⌘S，将高清截图（含标注）保存为 PNG / JPEG", key: "S / ⌘S")
+                    Divider().opacity(0.35)
+                    shortcutRow(title: "开启 / 关闭截图轻量标注", desc: "默认矩形框(5)，支持画笔(1)、荧光笔(2)、箭头(3)、直线(4) 及 ⌘Z 撤销", key: "D")
                     Divider().opacity(0.35)
                     shortcutRow(title: "智能吸附当前悬停窗口", desc: "移动鼠标悬停在任意窗口上，单击或按空格一键选中整窗", key: "Space / 单击")
                     Divider().opacity(0.35)

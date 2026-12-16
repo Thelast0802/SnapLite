@@ -1,6 +1,8 @@
 import Cocoa
 import CoreGraphics
 import CryptoKit
+import ImageIO
+import UniformTypeIdentifiers
 
 final class CaptureManager {
     static let shared = CaptureManager()
@@ -159,5 +161,45 @@ final class CaptureManager {
         let rep = NSBitmapImageRep(cgImage: image)
         guard let tiffData = rep.tiffRepresentation else { return }
         pasteboard.setData(tiffData, forType: .tiff)
+    }
+    
+    /// 生成带时间戳的默认截图文件名（无非法路径字符）
+    static func defaultScreenshotFileName(date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return "简映截图_\(formatter.string(from: date)).png"
+    }
+    
+    /// 将 CGImage 无损保存为本地 PNG（若目标扩展名为 jpg/jpeg 则编码为高质量 JPEG）
+    static func saveImage(_ image: CGImage, to url: URL) throws {
+        let ext = url.pathExtension.lowercased()
+        let isJPEG = (ext == "jpg" || ext == "jpeg")
+        let uti = (isJPEG ? UTType.jpeg : UTType.png).identifier as CFString
+        
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else {
+            throw NSError(
+                domain: "com.snaplite.app.capture",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "无法创建目标图像文件"]
+            )
+        }
+        
+        if isJPEG {
+            let options: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: 0.92
+            ]
+            CGImageDestinationAddImage(destination, image, options as CFDictionary)
+        } else {
+            CGImageDestinationAddImage(destination, image, nil)
+        }
+        
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(
+                domain: "com.snaplite.app.capture",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "写入图像数据失败，请检查目标目录写入权限"]
+            )
+        }
     }
 }

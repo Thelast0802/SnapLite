@@ -1,6 +1,6 @@
-# 简映 (SnapLite) GUI 界面设计规范与底层接口契约文档 (v3.0.1)
+# 简映 (SnapLite) GUI 界面设计规范与底层接口契约文档 (v3.0.2)
 
-> **文档版本**: v3.0.1（同步日期：2026-12-11）  
+> **文档版本**: v3.0.2（同步日期：2026-12-16）  
 > **应用名称**: **简映**（`CFBundleDisplayName = 简映`，Bundle ID 保持 `com.snaplite.app`，内部可执行文件 `SnapLite`，现有 `AppIcon.icns` / `AppIcon.png` 保持不变）  
 > **适用对象**: 负责「简映」界面迭代、交互优化、功能扩展与稳定性维护的开发 Agent 及工程师。  
 > **工程目录**: 仓库根目录 (`./`)  
@@ -44,7 +44,7 @@ Sources/SnapLite/
 │   ├── CaptureManager.swift            # 屏幕录制权限真实双重校验、二进制指纹 TCC 自动清理、屏幕捕获与裁剪
 │   ├── AccessibilityManager.swift      # 辅助功能权限真实校验与 tccutil 重置引导
 │   ├── OverlayPanel.swift              # 非激活零延迟全屏截屏面板（独立 GPU 零拷贝 CALayer.contents 背景层 + 非激活态全局按键兜底）
-│   ├── SelectionView.swift             # 选区交互、智能窗口吸附、9×9 放大镜、安全字体缓存、标注栏、OCR 悬停二级栏、原位翻译层
+│   ├── SelectionView.swift             # 选区交互、智能窗口吸附、9×9 放大镜、安全字体缓存、标注栏、复制/OCR 悬停二级栏、原位翻译层
 │   ├── AnnotationModel.swift           # 5 工具轻量标注模型与 CoreGraphics Retina 无损合成器
 │   └── InputTextReplacer.swift         # 划词来源上下文、选区屏幕坐标解析（原生 + 浏览器 TextMarker）、三级零剪贴板替换引擎
 ├── Clipboard/
@@ -82,6 +82,7 @@ flowchart TD
     Overlay --> Annotate["可选：轻量标注 (画笔/荧光笔/箭头/直线/矩形框)"]
     Annotate --> CapAction{"主工具条 / 单键操作"}
     CapAction -- "复制 (↵ / C)" --> CopyImg["无损合成标注并写入剪贴板"]
+    CapAction -- "保存 (悬停复制 / S / ⌘S)" --> SaveImg["无损合成标注并保存至本地 PNG/JPEG"]
     CapAction -- "提取文字 (O / ⇧O / 悬停二级按钮)" --> OCRMode{"OCR 模式"}
     OCRMode -- "展开浮窗" --> HUDOCR["FloatingHUDPanel -> OCRResultView"]
     OCRMode -- "直接复制" --> SilentOCR["静默 Vision OCR 写剪贴板 + 非激活 Toast 轻提示"]
@@ -185,15 +186,15 @@ flowchart TD
   * **字体崩溃免疫 (`SelectionCanvasFont`)**: 所有画布文字绘制均通过预热的静态安全字体缓存（直连磁盘 `Menlo-Bold`/`Menlo-Regular` → `monospacedDigitSystemFont` → `systemFont` → `labelFont` + 非空指针与有限字号校验），彻底根治 macOS 27.x 动态字体丢失引发的 CoreText `SIGABRT`。
 * **选区主操作条 (Action Toolbar)**:
   位于选区右下角外侧（四向自适应防屏幕溢出，全屏选区自动停靠底边内侧），排列顺序：
-  1. `[ 📄 复制 (↵) ]`: 无损合成标注（若有）并写入剪贴板。
-  2. `[ ✏️ 标注 (D) ]`: 展开/收起二级轻量标注工具栏。
+  1. `[ 📄 复制 ]`: 点击或按 `↵` / `C` 无损合成标注（若有）并写入剪贴板；**鼠标悬停 `0.14s` 后自动滑出二级下拉按钮「保存」**（与「提取文字」悬停互斥，键盘按 `S` / `⌘S` 亦可一键触发），弹出原生 `NSSavePanel`（自动记忆上次保存目录，默认桌面）将带标注的高清截图导出为本地 PNG / JPEG 文件。
+  2. `[ ✏️ 标注 (D) ]`: 展开/收起二级轻量标注工具栏（默认激活圆角矩形框选工具）。
   3. `[ 🔍 提取文字 ]`: 点击或按 `O` 执行 `AIConfig.shared.ocrDefaultAction` 默认动作；**鼠标悬停 `0.14s` 后自动滑出互补二级下拉按钮**（默认展开浮窗时滑出「提取并复制文本」，默认直接复制时滑出「提取并展开浮窗」），键盘按 `⇧O` 亦可一键触发互补动作，无需在主栏增加额外按钮。
   4. `[ 💬 翻译 (T) ]`: 按 `AIConfig.shared.translationStyle` 进入屏幕原位覆盖翻译或独立浮窗翻译。
   5. 分隔线
   6. `[ ✕ 取消 (Esc) ]`: 退出截屏（亦支持右键取消）。
   7. `[ ✨ 问问 AI (A) ]`: 紫色高亮按钮，将当前选区（含标注圈注）直接送入 `AskAIView`。
 * **二级轻量标注工具栏 (`AnnotationModel.swift`)**:
-  * **5 种高频工具**: 自由画笔 (`1`, 二次贝塞尔平滑曲线)、荧光笔划线 (`2`, 36% 透明粗笔触)、实心锐利箭头 (`3`)、直线 (`4`)、圆角矩形框 (`5`)；按住 `Shift` 时矩形约束为正方形、直线/箭头吸附 45° 倍数方向。
+  * **5 种高频工具**: 默认选中圆角矩形框 (`5`)，同时支持自由画笔 (`1`, 二次贝塞尔平滑曲线)、荧光笔划线 (`2`, 36% 透明粗笔触)、实心锐利箭头 (`3`)、直线 (`4`)；按住 `Shift` 时矩形约束为正方形、直线/箭头吸附 45° 倍数方向。
   * **5 高对比色圆点**: 标记红、活力橙、品牌蓝、翡翠绿、高亮黄。
   * **3 档线宽**: 细 (`2.4pt`)、中 (`4.0pt`)、粗 (`6.5pt`)。
   * **历史控制**: 撤销上一笔 (`⌘Z`)、清空全部标注。
@@ -369,11 +370,12 @@ CaptureManager.autoResetStalePermissionsIfNeeded()
 let hasScreen: Bool = CaptureManager.hasScreenCaptureAccess()
 let hasAX: Bool = AccessibilityManager.isAccessibilityTrusted()
 
-// 屏幕捕获、Retina 像素裁剪、带标注无损合成与写入剪贴板
+// 屏幕捕获、Retina 像素裁剪、带标注无损合成、写入剪贴板与本地 PNG/JPEG 导出
 let screenImg = CaptureManager.captureScreen(targetScreen)
 let cropped = CaptureManager.crop(image: screenImg, selectionInPoints: rect, screenHeight: h, scale: scale)
 let annotated = AnnotationRenderer.composeAnnotatedImage(baseImage: cropped, selectionSizeInPoints: rect.size, annotations: items)
 CaptureManager.copyToPasteboard(image: annotated)
+try CaptureManager.saveImage(annotated, to: targetURL)
 ```
 
 ### 5.5 零剪贴板输入框替换与选区坐标解析 (`InputTextReplacer`)

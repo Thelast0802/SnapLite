@@ -77,7 +77,7 @@ pkgbuild \
   --root "$PKG_ROOT" \
   --install-location "/Applications" \
   --identifier "com.snaplite.app" \
-  --version "3.0.1" \
+  --version "3.0.2" \
   "$PKG_OUTPUT"
 
 echo "==> 8. Creating clean compressed distribution archive ($ZIP_OUTPUT, no resource forks)..."
