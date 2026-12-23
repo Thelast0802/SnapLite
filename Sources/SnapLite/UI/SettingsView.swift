@@ -67,6 +67,7 @@ final class SettingsViewModel: ObservableObject {
     // 系统权限实时状态
     @Published var hasPermission: Bool = CaptureManager.hasScreenCaptureAccess()
     @Published var isAccessibilityTrusted: Bool = AccessibilityManager.isAccessibilityTrusted()
+    @Published var isMaccyRunning: Bool = !NSRunningApplication.runningApplications(withBundleIdentifier: "org.p0deje.Maccy").isEmpty
     private var permissionTimer: Timer?
     private var appIconCache: [String: NSImage] = [:]
     
@@ -513,6 +514,10 @@ final class SettingsViewModel: ObservableObject {
         let axTrusted = AccessibilityManager.isAccessibilityTrusted()
         if self.isAccessibilityTrusted != axTrusted {
             self.isAccessibilityTrusted = axTrusted
+        }
+        let maccyActive = !NSRunningApplication.runningApplications(withBundleIdentifier: "org.p0deje.Maccy").isEmpty
+        if self.isMaccyRunning != maccyActive {
+            self.isMaccyRunning = maccyActive
         }
         if axTrusted {
             GlobalSelectionManager.shared.refreshMonitorsIfTrusted()
@@ -1501,7 +1506,7 @@ struct SettingsView: View {
                                         .background(Capsule().fill(SnapTheme.fclashRunningGreenBg))
                                 }
                             }
-                            Text("每个服务商独立保存参数，API Key 加密存储于 macOS 系统钥匙串（Keychain），切换卡片互不覆盖。不填 Key 时默认使用免配置翻译通道。")
+                            Text("每个服务商独立保存参数，API Key 经 AES-256-GCM 加密后仅保存在本机应用支持目录（0600 仅当前用户可读），切换卡片互不覆盖。不填 Key 时默认使用免配置翻译通道。")
                                 .font(.system(size: 12, weight: .regular))
                                 .tracking(0.15)
                                 .foregroundColor(.secondary)
@@ -2553,6 +2558,22 @@ struct SettingsView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    
+                    if vm.isMaccyRunning {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundColor(SnapTheme.warningOrange)
+                            Text("检测到 Maccy 正在运行。若与简映共用同一快捷键（如 ⌃⌘V），会导致呼出时闪烁切换，建议更换其中一方快捷键或退出 Maccy。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .background(SnapTheme.fclashInnerBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
                 }
             }
             
@@ -2619,7 +2640,7 @@ struct SettingsView: View {
                         Text("快捷键唤出时的默认弹出位置")
                             .font(.system(size: 13, weight: .medium))
                         
-                        HStack(spacing: 10) {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                             ForEach(ClipboardPopupPosition.allCases) { pos in
                                 let selected = clipboardConfig.popupPosition == pos
                                 Button(action: {

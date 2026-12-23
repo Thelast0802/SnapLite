@@ -328,6 +328,75 @@ final class GlobalSelectionManager: ObservableObject {
         if let m = localMouseDownMonitor { NSEvent.removeMonitor(m); localMouseDownMonitor = nil }
     }
     
+    /// 已知会与本应用主线程产生同步 XPC 死锁的系统远程面板/沙盒服务标识
+    private static let blockedAXBundleIds: Set<String> = [
+        "com.apple.appkit.xpc.openAndSavePanelService",
+        "com.apple.appkit.xpc.openAndSavePanelService.arm64",
+        "com.apple.security.pboxd"
+    ]
+    
+    /// 立即取消任何尚未执行的延迟划词检测并清空点击快照（供截屏/保存面板拉起前调用）
+    func cancelPendingInspection() {
+        pendingInspectWorkItem?.cancel()
+        pendingInspectWorkItem = nil
+        lastMouseDownHitRole = ""
+        preClickSelectionText = nil
+    }
+    
+    /// 统一安全护栏：当本应用正在截屏、弹出保存面板、处于前台激活态或存在模态窗口时，
+    /// 绝对禁止在主线程执行任何同步 AXUIElement 调用，彻底杜绝 SnapLite 主线程 ⇄ openAndSavePanelService / 自身 NSApplicationAccessibility 的 AB-BA 死锁。
+    private func shouldSuppressAXInspection() -> Bool {
+        if let app = AppDelegate.shared, app.isCapturing || app.isPresentingSavePanel {
+            return true
+        }
+        if NSApp.isActive || NSApp.modalWindow != nil {
+            return true
+        }
+        return false
+    }
+    
+    /// 校验目标前台应用是否为安全的外部应用（排除本进程及无常规 bundleId / 远程面板 XPC 服务）
+    private func isSafeExternalApp(_ app: NSRunningApplication) -> Bool {
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return false
+        }
+        guard let bundleId = app.bundleIdentifier, !bundleId.isEmpty else {
+            return false
+        }
+        if bundleId == Bundle.main.bundleIdentifier {
+            return false
+        }
+        if Self.blockedAXBundleIds.contains(bundleId)
+            || bundleId.hasPrefix("com.apple.appkit.xpc.") {
+            return false
+        }
+        return true
+    }
+    
+    /// 校验命中的 AX 元素所属进程：若属于本进程、无常规 bundleId 或 openAndSavePanelService 等 XPC 进程，一律禁止读取其 AX 属性
+    private func isSafeExternalAXElement(_ element: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else {
+            return false
+        }
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            return false
+        }
+        guard let runningApp = NSRunningApplication(processIdentifier: pid),
+              let bundleId = runningApp.bundleIdentifier,
+              !bundleId.isEmpty else {
+            return false
+        }
+        if bundleId == Bundle.main.bundleIdentifier {
+            return false
+        }
+        if Self.blockedAXBundleIds.contains(bundleId)
+            || bundleId.hasPrefix("com.apple.appkit.xpc.") {
+            return false
+        }
+        return true
+    }
+    
     private func handleMouseDown(_ event: NSEvent) {
         // 新的点击开始时立刻取消上一次尚未执行的延迟检测，避免快速连续翻图/连点堆积触发
         pendingInspectWorkItem?.cancel()
@@ -341,10 +410,17 @@ final class GlobalSelectionManager: ObservableObject {
             hide()
         }
         
+        // 最高优先级死锁防线：本应用截屏、保存面板、自身激活或模态窗口期间绝不发起任何同步 AX 调用
+        if shouldSuppressAXInspection() {
+            lastMouseDownHitRole = ""
+            preClickSelectionText = nil
+            return
+        }
+        
         guard AIConfig.shared.isQuickSelectionEnabled,
               AccessibilityManager.isAccessibilityTrusted(),
               let frontApp = NSWorkspace.shared.frontmostApplication,
-              frontApp.bundleIdentifier != Bundle.main.bundleIdentifier,
+              isSafeExternalApp(frontApp),
               !AIConfig.shared.isAppExcluded(bundleId: frontApp.bundleIdentifier) else {
             lastMouseDownHitRole = ""
             if event.clickCount <= 1 {
@@ -367,14 +443,18 @@ final class GlobalSelectionManager: ObservableObject {
     }
     
     private func handleMouseUp(_ event: NSEvent) {
-        guard AIConfig.shared.isQuickSelectionEnabled else { return }
-        
-        if let frontApp = NSWorkspace.shared.frontmostApplication,
-           AIConfig.shared.isAppExcluded(bundleId: frontApp.bundleIdentifier) {
+        // 最高优先级死锁防线：本应用截屏、保存面板、自身激活或模态窗口期间立即清理状态并退出
+        if shouldSuppressAXInspection() {
+            cancelPendingInspection()
             return
         }
         
-        if let app = AppDelegate.shared, app.isCapturing {
+        guard AIConfig.shared.isQuickSelectionEnabled else { return }
+        
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              isSafeExternalApp(frontApp),
+              !AIConfig.shared.isAppExcluded(bundleId: frontApp.bundleIdentifier) else {
+            cancelPendingInspection()
             return
         }
         
@@ -471,17 +551,21 @@ final class GlobalSelectionManager: ObservableObject {
     }
     
     private func hitTestElement(at mouseLoc: NSPoint) -> AXUIElement? {
+        guard !shouldSuppressAXInspection() else { return nil }
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 1080
         let cgPoint = CGPoint(x: mouseLoc.x, y: primaryHeight - mouseLoc.y)
         let systemWide = AXUIElementCreateSystemWide()
         var elementAtPos: AXUIElement?
-        if AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &elementAtPos) == .success {
-            return elementAtPos
+        if AXUIElementCopyElementAtPosition(systemWide, Float(cgPoint.x), Float(cgPoint.y), &elementAtPos) == .success,
+           let el = elementAtPos,
+           isSafeExternalAXElement(el) {
+            return el
         }
         return nil
     }
     
     private func axRole(of element: AXUIElement) -> String {
+        guard !shouldSuppressAXInspection(), isSafeExternalAXElement(element) else { return "" }
         var roleVal: AnyObject?
         if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleVal) == .success,
            let role = roleVal as? String {
@@ -496,11 +580,13 @@ final class GlobalSelectionManager: ObservableObject {
     }
     
     private func readQuickFocusedSelectionText(for frontApp: NSRunningApplication) -> String? {
+        guard !shouldSuppressAXInspection(), isSafeExternalApp(frontApp) else { return nil }
         let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
         var focusedElement: AnyObject?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedElement) == .success,
            let element = focusedElement {
             let axEl = element as! AXUIElement
+            guard isSafeExternalAXElement(axEl) else { return nil }
             if let raw = extractRawText(from: axEl), let sanitized = sanitizeSelectedText(raw) {
                 return sanitized
             }
@@ -517,6 +603,7 @@ final class GlobalSelectionManager: ObservableObject {
         preClickSelectionText: String?,
         wasIBeamCursor: Bool
     ) {
+        guard !shouldSuppressAXInspection() else { return }
         let upElement = hitTestElement(at: mouseUp)
         let upRole = upElement.map { axRole(of: $0) } ?? ""
         
@@ -620,8 +707,13 @@ final class GlobalSelectionManager: ObservableObject {
         hitElement: AXUIElement?,
         completion: @escaping (FetchedSelection?) -> Void
     ) {
-        if let frontApp = NSWorkspace.shared.frontmostApplication,
-           AIConfig.shared.isAppExcluded(bundleId: frontApp.bundleIdentifier) {
+        guard !shouldSuppressAXInspection() else {
+            completion(nil)
+            return
+        }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              isSafeExternalApp(frontApp),
+              !AIConfig.shared.isAppExcluded(bundleId: frontApp.bundleIdentifier) else {
             completion(nil)
             return
         }
@@ -631,6 +723,7 @@ final class GlobalSelectionManager: ObservableObject {
     }
     
     private func extractRawText(from element: AXUIElement) -> String? {
+        guard !shouldSuppressAXInspection(), isSafeExternalAXElement(element) else { return nil }
         var selectedTextValue: AnyObject?
         if AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selectedTextValue) == .success,
            let str = selectedTextValue as? String {
@@ -667,9 +760,10 @@ final class GlobalSelectionManager: ObservableObject {
     }
     
     private func getSelectedContextViaAX(at mouseLoc: NSPoint, hitElement: AXUIElement?) -> FetchedSelection? {
+        guard !shouldSuppressAXInspection() else { return nil }
         guard AccessibilityManager.isAccessibilityTrusted() else { return nil }
         guard let frontApp = NSWorkspace.shared.frontmostApplication,
-              frontApp.bundleIdentifier != Bundle.main.bundleIdentifier else { return nil }
+              isSafeExternalApp(frontApp) else { return nil }
         
         let pid = frontApp.processIdentifier
         let appElement = AXUIElementCreateApplication(pid)
@@ -678,7 +772,7 @@ final class GlobalSelectionManager: ObservableObject {
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         
         // 优先检查鼠标实际命中的元素及其父节点，减少读取到页面无关焦点旧选区的概率
-        if let el = hitElement ?? hitTestElement(at: mouseLoc) {
+        if let el = hitElement ?? hitTestElement(at: mouseLoc), isSafeExternalAXElement(el) {
             if let str = extractRawText(from: el) {
                 return buildSelectionContext(app: frontApp, element: el, rawText: str)
             }
@@ -686,7 +780,7 @@ final class GlobalSelectionManager: ObservableObject {
             if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentVal) == .success,
                let parentEl = parentVal {
                 let axParent = parentEl as! AXUIElement
-                if let str = extractRawText(from: axParent) {
+                if isSafeExternalAXElement(axParent), let str = extractRawText(from: axParent) {
                     return buildSelectionContext(app: frontApp, element: axParent, rawText: str)
                 }
             }
@@ -696,7 +790,7 @@ final class GlobalSelectionManager: ObservableObject {
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedElement) == .success,
            let element = focusedElement {
             let axEl = element as! AXUIElement
-            if let str = extractRawText(from: axEl) {
+            if isSafeExternalAXElement(axEl), let str = extractRawText(from: axEl) {
                 return buildSelectionContext(app: frontApp, element: axEl, rawText: str)
             }
         }
@@ -705,15 +799,17 @@ final class GlobalSelectionManager: ObservableObject {
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindow) == .success,
            let win = focusedWindow {
             let axWin = win as! AXUIElement
-            if let str = extractRawText(from: axWin) {
-                return buildSelectionContext(app: frontApp, element: axWin, rawText: str)
-            }
-            var winFocusedEl: AnyObject?
-            if AXUIElementCopyAttributeValue(axWin, kAXFocusedUIElementAttribute as CFString, &winFocusedEl) == .success,
-               let el = winFocusedEl {
-                let axEl = el as! AXUIElement
-                if let str = extractRawText(from: axEl) {
-                    return buildSelectionContext(app: frontApp, element: axEl, rawText: str)
+            if isSafeExternalAXElement(axWin) {
+                if let str = extractRawText(from: axWin) {
+                    return buildSelectionContext(app: frontApp, element: axWin, rawText: str)
+                }
+                var winFocusedEl: AnyObject?
+                if AXUIElementCopyAttributeValue(axWin, kAXFocusedUIElementAttribute as CFString, &winFocusedEl) == .success,
+                   let el = winFocusedEl {
+                    let axEl = el as! AXUIElement
+                    if isSafeExternalAXElement(axEl), let str = extractRawText(from: axEl) {
+                        return buildSelectionContext(app: frontApp, element: axEl, rawText: str)
+                    }
                 }
             }
         }
@@ -727,7 +823,7 @@ final class GlobalSelectionManager: ObservableObject {
         if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &systemFocusedElement) == .success,
            let element = systemFocusedElement {
             let axEl = element as! AXUIElement
-            if let str = extractRawText(from: axEl) {
+            if isSafeExternalAXElement(axEl), let str = extractRawText(from: axEl) {
                 return buildSelectionContext(app: frontApp, element: axEl, rawText: str)
             }
         }

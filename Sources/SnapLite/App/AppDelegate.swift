@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
     private var toastDismissWorkItem: DispatchWorkItem?
     private var settingsWindow: NSWindow?
     private var activeSavePanel: NSSavePanel?
+    private var isPreparingSavePanel: Bool = false
     
     // 持久保活令牌，彻底禁止 macOS 对后台菜单栏应用启用 App Nap 休眠，杜绝快捷键冷启动延迟
     private var appNapActivityToken: NSObjectProtocol?
@@ -30,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
     
     var isCapturing: Bool {
         overlayPanel != nil
+    }
+    
+    var isPresentingSavePanel: Bool {
+        isPreparingSavePanel || activeSavePanel != nil
     }
     
     var isHUDOpen: Bool {
@@ -229,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
     
     func toggleClipboardHistoryFromHotKey() {
         guard ClipboardConfig.shared.isEnabled else { return }
-        if isCapturing { return }
+        if isCapturing || isPresentingSavePanel { return }
         
         if let panel = clipboardPanel, panel.isVisible {
             panel.hidePanel()
@@ -306,6 +311,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
     }
     
     @objc func startCapture() {
+        if isPreparingSavePanel {
+            return
+        }
+        if let savePanel = activeSavePanel {
+            NSApp.activate(ignoringOtherApps: true)
+            savePanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        
         let now = ProcessInfo.processInfo.systemUptime
         
         // 防中断核心保护：若当前截屏面板刚打开 (< 0.55s) 或用户正在拖拽/标注/原位翻译中，绝不暴力关闭重建
@@ -391,6 +405,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
     }
     
     func selectionView(_ view: SelectionView, didAction action: SelectionAction, cropImage: CGImage, selectionScreenRect: CGRect) {
+        if action == .save {
+            // 立即标记保存面板准备中并取消任何在途划词 AX 探测，消除 overlayPanel 关闭到 NSSavePanel 创建之间的 80ms 状态空窗
+            isPreparingSavePanel = true
+            GlobalSelectionManager.shared.cancelPendingInspection()
+            GlobalSelectionManager.shared.hide()
+            
+            // 先立即隐藏全屏遮罩（零视觉延迟），待当前 NSButton 事件追踪循环与 WindowServer 销毁完全结束后
+            // 再关闭 OverlayPanel 并拉起系统 NSSavePanel，避免在按钮回调栈内销毁 contentView 并立即触发远程 XPC 保存面板导致卡死
+            let panelToClose = overlayPanel
+            overlayPanel = nil
+            panelToClose?.orderOut(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                panelToClose?.close()
+                self?.presentSaveImagePanel(image: cropImage, near: selectionScreenRect)
+            }
+            return
+        }
+        
         overlayPanel?.close()
         overlayPanel = nil
         
@@ -399,9 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
             CaptureManager.copyToPasteboard(image: cropImage)
             
         case .save:
-            DispatchQueue.main.async { [weak self] in
-                self?.presentSaveImagePanel(image: cropImage, near: selectionScreenRect)
-            }
+            break
             
         case .ocr:
             showHUD(near: selectionScreenRect, placement: .besideSelection) { [weak self] in
@@ -431,8 +461,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
     
     /// 弹出系统原生保存面板，将当前截图（含标注）无损保存至用户选择的本地文件夹
     private func presentSaveImagePanel(image: CGImage, near selectionRect: CGRect) {
-        activeSavePanel?.close()
-        activeSavePanel = nil
+        if let existing = activeSavePanel {
+            isPreparingSavePanel = false
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        
+        GlobalSelectionManager.shared.cancelPendingInspection()
+        GlobalSelectionManager.shared.hide()
         
         let panel = NSSavePanel()
         panel.title = "保存截图"
@@ -444,24 +481,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         panel.allowsOtherFileTypes = false
         panel.nameFieldStringValue = CaptureManager.defaultScreenshotFileName()
         
+        // 不在主线程同步调用 FileManager.fileExists 探测 TCC 受保护目录（如桌面/文稿），
+        // 直接交由系统 Powerbox 远程面板进程安全解析目录（若目录不存在系统会自动回退默认位置）
         let lastDirKey = "SnapLite_LastSaveDirectory"
-        var isDir: ObjCBool = false
-        if let savedPath = UserDefaults.standard.string(forKey: lastDirKey),
-           FileManager.default.fileExists(atPath: savedPath, isDirectory: &isDir),
-           isDir.boolValue {
+        if let savedPath = UserDefaults.standard.string(forKey: lastDirKey), !savedPath.isEmpty {
             panel.directoryURL = URL(fileURLWithPath: savedPath, isDirectory: true)
         } else if let desktopURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first {
             panel.directoryURL = desktopURL
         }
         
+        // 先绑定 activeSavePanel 再清 isPreparingSavePanel，确保 isPresentingSavePanel 全程连续为 true 无空窗
         self.activeSavePanel = panel
+        self.isPreparingSavePanel = false
+        // 严禁手动覆盖 panel.level = .modalPanel：在 LSUIElement 菜单栏应用中强制提升 NSSavePanel 层级
+        // 会干扰 macOS 14+ NSRemoteSavePanel 远程 XPC 桥接，且可能遮挡系统 TCC 目录授权弹窗造成假死
         NSApp.activate(ignoringOtherApps: true)
-        panel.level = .modalPanel
         
         panel.begin { [weak self] response in
-            Task { @MainActor [weak self] in
-                self?.activeSavePanel = nil
-                guard response == .OK, let targetURL = panel.url else { return }
+            // 在回调内同步取出 URL，延迟到下一个 RunLoop 释放 activeSavePanel，确保关闭按钮的 mouseUp 仍处于保护态
+            let targetURL: URL? = (response == .OK) ? panel.url : nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.activeSavePanel = nil
+                self.isPreparingSavePanel = false
+                guard let targetURL else { return }
                 
                 let dirPath = targetURL.deletingLastPathComponent().path
                 UserDefaults.standard.set(dirPath, forKey: lastDirKey)
@@ -471,29 +514,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
                 let imgW = image.width
                 let imgH = image.height
                 
-                do {
-                    try await Task.detached(priority: .userInitiated) {
-                        try CaptureManager.saveImage(image, to: targetURL)
-                    }.value
-                    DiagnosticLogger.shared.log(
-                        "Saved screenshot \(imgW)x\(imgH) format=\(ext.isEmpty ? "png" : ext)",
-                        category: "Capture"
-                    )
-                    self?.showFloatingToast(
-                        message: "已保存截图：\(fileName)",
-                        isSuccess: true,
-                        near: selectionRect
-                    )
-                } catch {
-                    DiagnosticLogger.shared.logError(
-                        "Save screenshot failed: \(error.localizedDescription)",
-                        category: "Capture"
-                    )
-                    self?.showFloatingToast(
-                        message: "保存失败：\(error.localizedDescription)",
-                        isSuccess: false,
-                        near: selectionRect
-                    )
+                Task { @MainActor [weak self] in
+                    do {
+                        try await Task.detached(priority: .userInitiated) {
+                            try CaptureManager.saveImage(image, to: targetURL)
+                        }.value
+                        DiagnosticLogger.shared.log(
+                            "Saved screenshot \(imgW)x\(imgH) format=\(ext.isEmpty ? "png" : ext)",
+                            category: "Capture"
+                        )
+                        self?.showFloatingToast(
+                            message: "已保存截图：\(fileName)",
+                            isSuccess: true,
+                            near: selectionRect
+                        )
+                    } catch {
+                        DiagnosticLogger.shared.logError(
+                            "Save screenshot failed: \(error.localizedDescription)",
+                            category: "Capture"
+                        )
+                        self?.showFloatingToast(
+                            message: "保存失败：\(error.localizedDescription)",
+                            isSuccess: false,
+                            near: selectionRect
+                        )
+                    }
                 }
             }
         }
@@ -738,7 +783,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         clipboardPanel?.close()
         overlayPanel?.close()
         hudPanel?.close()
-        activeSavePanel?.close()
+        isPreparingSavePanel = false
+        activeSavePanel?.cancel(nil)
         activeSavePanel = nil
         settingsWindow?.delegate = nil
         settingsWindow?.contentView = nil

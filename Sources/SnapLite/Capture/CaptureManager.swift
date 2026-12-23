@@ -171,17 +171,18 @@ final class CaptureManager {
         return "简映截图_\(formatter.string(from: date)).png"
     }
     
-    /// 将 CGImage 无损保存为本地 PNG（若目标扩展名为 jpg/jpeg 则编码为高质量 JPEG）
+    /// 将 CGImage 无损保存为本地 PNG（若目标扩展名为 jpg/jpeg 则编码为高质量 JPEG），采用内存编码+原子写入避免文件句柄阻塞
     static func saveImage(_ image: CGImage, to url: URL) throws {
         let ext = url.pathExtension.lowercased()
         let isJPEG = (ext == "jpg" || ext == "jpeg")
         let uti = (isJPEG ? UTType.jpeg : UTType.png).identifier as CFString
         
-        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else {
+        guard let mutableData = CFDataCreateMutable(nil, 0),
+              let destination = CGImageDestinationCreateWithData(mutableData, uti, 1, nil) else {
             throw NSError(
                 domain: "com.snaplite.app.capture",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "无法创建目标图像文件"]
+                userInfo: [NSLocalizedDescriptionKey: "无法初始化图像编码器"]
             )
         }
         
@@ -198,8 +199,11 @@ final class CaptureManager {
             throw NSError(
                 domain: "com.snaplite.app.capture",
                 code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "写入图像数据失败，请检查目标目录写入权限"]
+                userInfo: [NSLocalizedDescriptionKey: "图像编码失败"]
             )
         }
+        
+        let imageData = mutableData as Data
+        try imageData.write(to: url, options: .atomic)
     }
 }

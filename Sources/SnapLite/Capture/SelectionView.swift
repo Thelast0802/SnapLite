@@ -409,6 +409,200 @@ struct DetectedWindowInfo: Sendable {
     let localRect: CGRect
 }
 
+// MARK: - 选区缩放控制点与几何计算工具（纯值类型，便于精确命中检测与单测验证）
+
+enum SelectionResizeHandle: CaseIterable, Equatable, Sendable {
+    case topLeft
+    case top
+    case topRight
+    case right
+    case bottomRight
+    case bottom
+    case bottomLeft
+    case left
+    
+    /// 返回该控制点在选区矩形上的逻辑坐标（AppKit 左下角原点：maxY 为顶边，minY 为底边）
+    func point(in rect: CGRect) -> CGPoint {
+        switch self {
+        case .topLeft:     return CGPoint(x: rect.minX, y: rect.maxY)
+        case .top:         return CGPoint(x: rect.midX, y: rect.maxY)
+        case .topRight:    return CGPoint(x: rect.maxX, y: rect.maxY)
+        case .right:       return CGPoint(x: rect.maxX, y: rect.midY)
+        case .bottomRight: return CGPoint(x: rect.maxX, y: rect.minY)
+        case .bottom:      return CGPoint(x: rect.midX, y: rect.minY)
+        case .bottomLeft:  return CGPoint(x: rect.minX, y: rect.minY)
+        case .left:        return CGPoint(x: rect.minX, y: rect.midY)
+        }
+    }
+    
+    var adjustsLeft: Bool { self == .topLeft || self == .left || self == .bottomLeft }
+    var adjustsRight: Bool { self == .topRight || self == .right || self == .bottomRight }
+    var adjustsTop: Bool { self == .topLeft || self == .top || self == .topRight }
+    var adjustsBottom: Bool { self == .bottomLeft || self == .bottom || self == .bottomRight }
+}
+
+enum SelectionRectGeometry {
+    static let defaultMinSize: CGFloat = 10.0
+    
+    /// 命中测试：优先检测 4 个角点，其次 4 条边中点，最后检测 4 条边框线
+    static func hitTestHandle(
+        at point: CGPoint,
+        in rect: CGRect,
+        handleRadius: CGFloat = 10.0,
+        edgeTolerance: CGFloat = 5.0
+    ) -> SelectionResizeHandle? {
+        let corners: [SelectionResizeHandle] = [.topLeft, .topRight, .bottomRight, .bottomLeft]
+        if let bestCorner = closestHandle(in: corners, to: point, in: rect, maxDistance: handleRadius) {
+            return bestCorner
+        }
+        
+        let midpoints: [SelectionResizeHandle] = [.top, .right, .bottom, .left]
+        if let bestMidpoint = closestHandle(in: midpoints, to: point, in: rect, maxDistance: handleRadius) {
+            return bestMidpoint
+        }
+        
+        // 选区达到一定尺寸后，允许直接拖动四条边框线进行单方向缩放
+        guard rect.width >= 20, rect.height >= 20 else { return nil }
+        
+        let withinX = point.x >= rect.minX - edgeTolerance && point.x <= rect.maxX + edgeTolerance
+        let withinY = point.y >= rect.minY - edgeTolerance && point.y <= rect.maxY + edgeTolerance
+        
+        let distTop = withinX ? abs(point.y - rect.maxY) : .greatestFiniteMagnitude
+        let distBottom = withinX ? abs(point.y - rect.minY) : .greatestFiniteMagnitude
+        let distLeft = withinY ? abs(point.x - rect.minX) : .greatestFiniteMagnitude
+        let distRight = withinY ? abs(point.x - rect.maxX) : .greatestFiniteMagnitude
+        
+        let edgeCandidates: [(SelectionResizeHandle, CGFloat)] = [
+            (.top, distTop),
+            (.bottom, distBottom),
+            (.left, distLeft),
+            (.right, distRight)
+        ]
+        if let best = edgeCandidates.min(by: { $0.1 < $1.1 }), best.1 <= edgeTolerance {
+            return best.0
+        }
+        return nil
+    }
+    
+    private static func closestHandle(
+        in handles: [SelectionResizeHandle],
+        to point: CGPoint,
+        in rect: CGRect,
+        maxDistance: CGFloat
+    ) -> SelectionResizeHandle? {
+        var bestHandle: SelectionResizeHandle? = nil
+        var bestDistance = maxDistance
+        for handle in handles {
+            let pt = handle.point(in: rect)
+            let dist = hypot(point.x - pt.x, point.y - pt.y)
+            if dist <= bestDistance {
+                bestDistance = dist
+                bestHandle = handle
+            }
+        }
+        return bestHandle
+    }
+    
+    /// 根据锚定初始矩形、拖动的控制点与当前光标位置计算新选区：
+    /// 自动钳制在屏幕边界内、支持反向越过对边自动翻转归一化、并保证最小尺寸不小于 minSize。
+    static func resizedRect(
+        from anchor: CGRect,
+        handle: SelectionResizeHandle,
+        dragPoint: CGPoint,
+        within bounds: CGRect,
+        minSize: CGFloat = defaultMinSize
+    ) -> CGRect {
+        let px = min(max(bounds.minX, dragPoint.x), bounds.maxX)
+        let py = min(max(bounds.minY, dragPoint.y), bounds.maxY)
+        
+        let effectiveMinW = min(max(1.0, minSize), bounds.width)
+        let effectiveMinH = min(max(1.0, minSize), bounds.height)
+        
+        var minX = anchor.minX
+        var maxX = anchor.maxX
+        var minY = anchor.minY
+        var maxY = anchor.maxY
+        
+        if handle.adjustsLeft {
+            let fixedX = anchor.maxX
+            (minX, maxX) = normalizedSpan(
+                fixed: fixedX,
+                moving: px,
+                lowerBound: bounds.minX,
+                upperBound: bounds.maxX,
+                minLength: effectiveMinW
+            )
+        } else if handle.adjustsRight {
+            let fixedX = anchor.minX
+            (minX, maxX) = normalizedSpan(
+                fixed: fixedX,
+                moving: px,
+                lowerBound: bounds.minX,
+                upperBound: bounds.maxX,
+                minLength: effectiveMinW
+            )
+        }
+        
+        if handle.adjustsBottom {
+            let fixedY = anchor.maxY
+            (minY, maxY) = normalizedSpan(
+                fixed: fixedY,
+                moving: py,
+                lowerBound: bounds.minY,
+                upperBound: bounds.maxY,
+                minLength: effectiveMinH
+            )
+        } else if handle.adjustsTop {
+            let fixedY = anchor.minY
+            (minY, maxY) = normalizedSpan(
+                fixed: fixedY,
+                moving: py,
+                lowerBound: bounds.minY,
+                upperBound: bounds.maxY,
+                minLength: effectiveMinH
+            )
+        }
+        
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+    
+    private static func normalizedSpan(
+        fixed: CGFloat,
+        moving: CGFloat,
+        lowerBound: CGFloat,
+        upperBound: CGFloat,
+        minLength: CGFloat
+    ) -> (CGFloat, CGFloat) {
+        var low = min(fixed, moving)
+        var high = max(fixed, moving)
+        if high - low < minLength {
+            if moving >= fixed {
+                low = fixed
+                high = min(upperBound, fixed + minLength)
+                if high - low < minLength {
+                    low = max(lowerBound, high - minLength)
+                }
+            } else {
+                high = fixed
+                low = max(lowerBound, fixed - minLength)
+                if high - low < minLength {
+                    high = min(upperBound, low + minLength)
+                }
+            }
+        }
+        return (low, high)
+    }
+    
+    /// 整体平移选区，保持宽高不变且严格限制在屏幕边界内
+    static func movedRect(from origin: CGRect, delta: CGPoint, within bounds: CGRect) -> CGRect {
+        let width = min(origin.width, bounds.width)
+        let height = min(origin.height, bounds.height)
+        let clampedX = min(max(bounds.minX, origin.origin.x + delta.x), bounds.maxX - width)
+        let clampedY = min(max(bounds.minY, origin.origin.y + delta.y), bounds.maxY - height)
+        return CGRect(x: clampedX, y: clampedY, width: width, height: height)
+    }
+}
+
 // MARK: - 主选区视图
 
 final class SelectionView: NSView {
@@ -425,6 +619,14 @@ final class SelectionView: NSView {
     private var startPoint: CGPoint?
     private var currentRect: CGRect?
     private var mouseLocation: CGPoint = .zero
+    
+    // 选区缩放与整体平移交互状态
+    private var activeResizeHandle: SelectionResizeHandle? = nil
+    private var hoveredResizeHandle: SelectionResizeHandle? = nil
+    private var resizeAnchorRect: CGRect? = nil
+    private var isMovingSelection: Bool = false
+    private var moveStartPoint: CGPoint? = nil
+    private var moveOriginRect: CGRect? = nil
     
     private var detectedWindows: [DetectedWindowInfo] = []
     private var hoveredWindowRect: CGRect? = nil
@@ -467,9 +669,78 @@ final class SelectionView: NSView {
     private var inPlaceTargetLang: String = "中文（简体）"
     private var toastView: NSView?
     
-    /// 当前是否正处于活跃的拖拽选区、标记绘制或已有未保存标注状态（供 AppDelegate 防止快捷键误中断）
+    /// 当前是否正处于活跃的拖拽选区、缩放/移动选区、标记绘制或已有未保存标注状态（供 AppDelegate 防止快捷键误中断）
     var isInteracting: Bool {
-        isDragging || isDrawingAnnotation || !annotations.isEmpty || inPlaceOverlayView != nil
+        isDragging || activeResizeHandle != nil || isMovingSelection || isDrawingAnnotation || !annotations.isEmpty || inPlaceOverlayView != nil
+    }
+    
+    /// 自绘 Retina 高清对角双向缩放光标（无私有 API 依赖）：↖↘ 与 ↗↙
+    private static func makeDiagonalResizeCursor(degrees: CGFloat) -> NSCursor {
+        let size = NSSize(width: 22, height: 22)
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.saveGState()
+            ctx.translateBy(x: rect.midX, y: rect.midY)
+            ctx.rotate(by: degrees * .pi / 180.0)
+            
+            let arrowPath = CGMutablePath()
+            // 水平双向箭头轮廓，旋转 45° / 135° 即得标准对角缩放光标
+            arrowPath.move(to: CGPoint(x: -8.5, y: 0))
+            arrowPath.addLine(to: CGPoint(x: -4.2, y: 4.0))
+            arrowPath.addLine(to: CGPoint(x: -4.2, y: 1.5))
+            arrowPath.addLine(to: CGPoint(x: 4.2, y: 1.5))
+            arrowPath.addLine(to: CGPoint(x: 4.2, y: 4.0))
+            arrowPath.addLine(to: CGPoint(x: 8.5, y: 0))
+            arrowPath.addLine(to: CGPoint(x: 4.2, y: -4.0))
+            arrowPath.addLine(to: CGPoint(x: 4.2, y: -1.5))
+            arrowPath.addLine(to: CGPoint(x: -4.2, y: -1.5))
+            arrowPath.addLine(to: CGPoint(x: -4.2, y: -4.0))
+            arrowPath.closeSubpath()
+            
+            ctx.setLineJoin(.round)
+            ctx.setLineWidth(2.2)
+            ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.96))
+            ctx.addPath(arrowPath)
+            ctx.strokePath()
+            
+            ctx.setFillColor(CGColor(red: 0.08, green: 0.08, blue: 0.08, alpha: 1.0))
+            ctx.addPath(arrowPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 11, y: 11))
+    }
+    
+    private static let diagonalNWSECursor: NSCursor = makeDiagonalResizeCursor(degrees: -45)
+    private static let diagonalNESWCursor: NSCursor = makeDiagonalResizeCursor(degrees: 45)
+    
+    private func cursor(for handle: SelectionResizeHandle) -> NSCursor {
+        switch handle {
+        case .left, .right:
+            return .resizeLeftRight
+        case .top, .bottom:
+            return .resizeUpDown
+        case .topLeft, .bottomRight:
+            return SelectionView.diagonalNWSECursor
+        case .topRight, .bottomLeft:
+            return SelectionView.diagonalNESWCursor
+        }
+    }
+    
+    /// 当选区左下角原点因缩放而变化时，平移已有标注的选区局部坐标以保持标注与屏幕画面像素对齐
+    private func shiftAnnotations(by dx: CGFloat, dy: CGFloat) {
+        guard dx != 0 || dy != 0 else { return }
+        for idx in annotations.indices {
+            annotations[idx].startPoint.x += dx
+            annotations[idx].startPoint.y += dy
+            annotations[idx].endPoint.x += dx
+            annotations[idx].endPoint.y += dy
+            for pIdx in annotations[idx].points.indices {
+                annotations[idx].points[pIdx].x += dx
+                annotations[idx].points[pIdx].y += dy
+            }
+        }
     }
     
     static let snapCrosshairCursor: NSCursor = {
@@ -658,8 +929,28 @@ final class SelectionView: NSView {
             NSCursor.arrow.set()
             return
         }
+        if let activeHandle = activeResizeHandle {
+            cursor(for: activeHandle).set()
+            return
+        }
+        if isMovingSelection {
+            NSCursor.closedHand.set()
+            return
+        }
         if isAnnotationMode, let rect = currentRect, rect.contains(mouseLocation) {
             NSCursor.crosshair.set()
+            return
+        }
+        if !isAnnotationMode, inPlaceOverlayView == nil, let rect = currentRect {
+            if let handle = SelectionRectGeometry.hitTestHandle(at: mouseLocation, in: rect) {
+                cursor(for: handle).set()
+                return
+            }
+            if rect.contains(mouseLocation) {
+                NSCursor.openHand.set()
+                return
+            }
+            SelectionView.snapCrosshairCursor.set()
             return
         }
         if isDragging || currentRect == nil {
@@ -839,11 +1130,40 @@ final class SelectionView: NSView {
             }
         }
         
-        // 重新框选新区域时清理旧标记
+        // 非标注模式下：已有选区时优先支持拖动 8 个控制点/4 条边框缩放，或拖动选区内部整体平移
+        if !isAnnotationMode, let rect = currentRect {
+            if let handle = SelectionRectGeometry.hitTestHandle(at: point, in: rect) {
+                activeResizeHandle = handle
+                hoveredResizeHandle = handle
+                resizeAnchorRect = rect
+                hideToolbar()
+                updateAppropriateCursor()
+                needsDisplay = true
+                return
+            }
+            if rect.contains(point) {
+                isMovingSelection = true
+                moveStartPoint = clampToBounds(point)
+                moveOriginRect = rect
+                hoveredResizeHandle = nil
+                hideToolbar()
+                updateAppropriateCursor()
+                needsDisplay = true
+                return
+            }
+        }
+        
+        // 重新框选新区域时清理旧标记与缩放/移动状态
         annotations.removeAll()
         activeDrawingAnnotation = nil
         isDrawingAnnotation = false
         isAnnotationMode = false
+        activeResizeHandle = nil
+        hoveredResizeHandle = nil
+        resizeAnchorRect = nil
+        isMovingSelection = false
+        moveStartPoint = nil
+        moveOriginRect = nil
         hideToolbar()
         
         let clampedPoint = clampToBounds(point)
@@ -893,6 +1213,37 @@ final class SelectionView: NSView {
             return
         }
         
+        // 拖拽控制点 / 边框实时调整选区大小
+        if let handle = activeResizeHandle, let anchor = resizeAnchorRect {
+            let clamped = clampToBounds(rawPoint)
+            mouseLocation = clamped
+            let oldRect = currentRect ?? anchor
+            let newRect = SelectionRectGeometry.resizedRect(
+                from: anchor,
+                handle: handle,
+                dragPoint: clamped,
+                within: bounds
+            )
+            if !annotations.isEmpty {
+                shiftAnnotations(by: oldRect.minX - newRect.minX, dy: oldRect.minY - newRect.minY)
+            }
+            currentRect = newRect
+            updateAppropriateCursor()
+            needsDisplay = true
+            return
+        }
+        
+        // 拖拽选区内部整体平移
+        if isMovingSelection, let start = moveStartPoint, let origin = moveOriginRect {
+            let clamped = clampToBounds(rawPoint)
+            mouseLocation = clamped
+            let delta = CGPoint(x: clamped.x - start.x, y: clamped.y - start.y)
+            currentRect = SelectionRectGeometry.movedRect(from: origin, delta: delta, within: bounds)
+            updateAppropriateCursor()
+            needsDisplay = true
+            return
+        }
+        
         guard isDragging, let start = startPoint else { return }
         let point = clampToBounds(rawPoint)
         mouseLocation = point
@@ -914,6 +1265,19 @@ final class SelectionView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         mouseLocation = point
+        
+        if !isDragging && activeResizeHandle == nil && !isMovingSelection && !isDrawingAnnotation && !isAnnotationMode && inPlaceOverlayView == nil,
+           let rect = currentRect {
+            let newHover = isPointInAnyToolbar(point) ? nil : SelectionRectGeometry.hitTestHandle(at: point, in: rect)
+            if newHover != hoveredResizeHandle {
+                hoveredResizeHandle = newHover
+                needsDisplay = true
+            }
+        } else if hoveredResizeHandle != nil {
+            hoveredResizeHandle = nil
+            needsDisplay = true
+        }
+        
         updateAppropriateCursor()
         
         if !isDragging && !isDrawingAnnotation && currentRect == nil && inPlaceOverlayView == nil {
@@ -923,7 +1287,7 @@ final class SelectionView: NSView {
                 hoveredWindowRect = nil
             }
             needsDisplay = true
-        } else if isDragging {
+        } else if isDragging || activeResizeHandle != nil {
             needsDisplay = true
         }
     }
@@ -938,6 +1302,32 @@ final class SelectionView: NSView {
                 }
             }
             activeDrawingAnnotation = nil
+            updateAppropriateCursor()
+            needsDisplay = true
+            return
+        }
+        
+        if activeResizeHandle != nil {
+            activeResizeHandle = nil
+            resizeAnchorRect = nil
+            if let rect = currentRect {
+                hoveredResizeHandle = isPointInAnyToolbar(mouseLocation)
+                    ? nil
+                    : SelectionRectGeometry.hitTestHandle(at: mouseLocation, in: rect)
+                showToolbar(for: rect)
+            }
+            updateAppropriateCursor()
+            needsDisplay = true
+            return
+        }
+        
+        if isMovingSelection {
+            isMovingSelection = false
+            moveStartPoint = nil
+            moveOriginRect = nil
+            if let rect = currentRect {
+                showToolbar(for: rect)
+            }
             updateAppropriateCursor()
             needsDisplay = true
             return
@@ -1017,7 +1407,7 @@ final class SelectionView: NSView {
             if inPlaceOverlayView == nil {
                 drawDimensionBadge(for: rect)
             }
-            if isDragging && !isDrawingAnnotation {
+            if (isDragging || activeResizeHandle != nil) && !isDrawingAnnotation {
                 drawMagnifierLoupe(context: context, at: mouseLocation)
             }
         } else if let hovered = hoveredWindowRect, !isDragging, currentRect == nil {
@@ -1232,28 +1622,39 @@ final class SelectionView: NSView {
     }
     
     private func drawControlPoints(context: CGContext, rect: CGRect) {
-        let points = [
-            CGPoint(x: rect.minX, y: rect.minY),
-            CGPoint(x: rect.minX, y: rect.midY),
-            CGPoint(x: rect.minX, y: rect.maxY),
-            CGPoint(x: rect.midX, y: rect.maxY),
-            CGPoint(x: rect.maxX, y: rect.maxY),
-            CGPoint(x: rect.maxX, y: rect.midY),
-            CGPoint(x: rect.maxX, y: rect.minY),
-            CGPoint(x: rect.midX, y: rect.minY)
-        ]
-        
-        let radius: CGFloat = 3.4
+        guard inPlaceOverlayView == nil else { return }
         context.saveGState()
-        context.setShadow(offset: CGSize(width: 0, height: 0.5), blur: 1.5, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+        context.setShadow(offset: CGSize(width: 0, height: 0.6), blur: 2.0, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.35))
         
-        for pt in points {
-            let dotRect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
-            context.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
-            context.fillEllipse(in: dotRect)
-            context.setStrokeColor(CGColor(red: 0.07, green: 0.47, blue: 1.0, alpha: 0.95))
-            context.setLineWidth(1.1)
-            context.strokeEllipse(in: dotRect)
+        for handle in SelectionResizeHandle.allCases {
+            let pt = handle.point(in: rect)
+            let isHighlighted = !isAnnotationMode && (activeResizeHandle == handle || hoveredResizeHandle == handle)
+            
+            if isAnnotationMode {
+                let radius: CGFloat = 2.8
+                let dotRect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+                context.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.65))
+                context.fillEllipse(in: dotRect)
+                context.setStrokeColor(CGColor(red: 0.07, green: 0.47, blue: 1.0, alpha: 0.55))
+                context.setLineWidth(1.0)
+                context.strokeEllipse(in: dotRect)
+            } else if isHighlighted {
+                let radius: CGFloat = 5.4
+                let dotRect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+                context.setFillColor(CGColor(red: 0.07, green: 0.47, blue: 1.0, alpha: 1.0))
+                context.fillEllipse(in: dotRect)
+                context.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+                context.setLineWidth(2.0)
+                context.strokeEllipse(in: dotRect)
+            } else {
+                let radius: CGFloat = 4.2
+                let dotRect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+                context.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
+                context.fillEllipse(in: dotRect)
+                context.setStrokeColor(CGColor(red: 0.07, green: 0.47, blue: 1.0, alpha: 0.98))
+                context.setLineWidth(1.4)
+                context.strokeEllipse(in: dotRect)
+            }
         }
         context.restoreGState()
     }
@@ -1776,6 +2177,7 @@ final class SelectionView: NSView {
         hideCopyHoverSubmenu()
         hideOCRHoverSubmenu()
         isAnnotationMode.toggle()
+        hoveredResizeHandle = nil
         annotateToggleButton?.isActiveTool = isAnnotationMode
         if isAnnotationMode {
             showAnnotationToolbar(for: rect)
@@ -1783,6 +2185,7 @@ final class SelectionView: NSView {
             hideAnnotationToolbar()
         }
         updateAppropriateCursor()
+        needsDisplay = true
     }
     
     private func selectAnnotationTool(_ tool: AnnotationTool) {

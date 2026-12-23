@@ -24,6 +24,7 @@ swiftc -Osize -wmo \
   -framework SwiftUI \
   -framework Vision \
   -framework CoreML \
+  -framework NaturalLanguage \
   -framework Translation \
   -framework Carbon \
   -framework ImageIO \

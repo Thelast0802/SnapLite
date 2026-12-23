@@ -120,6 +120,7 @@ struct ClipboardItem: Codable, Identifiable, Equatable, Sendable {
 
 enum ClipboardPopupPosition: String, CaseIterable, Identifiable {
     case cursor = "cursor"
+    case caret = "caret"
     case center = "center"
     case statusBar = "statusBar"
     
@@ -127,7 +128,8 @@ enum ClipboardPopupPosition: String, CaseIterable, Identifiable {
     
     var title: String {
         switch self {
-        case .cursor: return "跟随光标附近"
+        case .cursor: return "跟随鼠标指针"
+        case .caret: return "输入光标优先"
         case .center: return "当前屏幕居中"
         case .statusBar: return "菜单栏图标下方"
         }
@@ -135,7 +137,8 @@ enum ClipboardPopupPosition: String, CaseIterable, Identifiable {
     
     var subtitle: String {
         switch self {
-        case .cursor: return "快捷键唤出时贴近输入光标或鼠标位置（推荐）"
+        case .cursor: return "快捷键唤出时精准弹在当前鼠标所在屏幕与指针旁（推荐）"
+        case .caret: return "优先贴近同屏文本输入光标，不可用或跨屏时回退鼠标位置"
         case .center: return "在当前鼠标所在显示器正中央展示"
         case .statusBar: return "固定从顶部菜单栏 简映 图标正下方展开"
         }
@@ -144,6 +147,7 @@ enum ClipboardPopupPosition: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .cursor: return "cursorarrow.click.2"
+        case .caret: return "text.cursor"
         case .center: return "macwindow"
         case .statusBar: return "menubar.arrow.up.rectangle"
         }

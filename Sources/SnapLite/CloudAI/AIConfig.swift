@@ -1,5 +1,5 @@
+import CryptoKit
 import Foundation
-import Security
 import SwiftUI
 
 enum TranslationPresentationStyle: String, CaseIterable, Identifiable {
@@ -98,25 +98,100 @@ struct ExcludedApp: Codable, Identifiable, Equatable {
     let name: String
 }
 
-// MARK: - macOS 系统钥匙串安全存储层（将全部 API Key 加密存入登录钥匙串，杜绝 plist 明文泄露）
+// MARK: - 本地 AES-256-GCM 加密密钥存储层（0700/0600 仅当前用户可读，彻底避免 Ad-hoc 签名触发 macOS 钥匙串密码弹窗）
 
-private enum KeychainSecretStore {
-    private static let service = "com.snaplite.app"
-    private static let account = "provider_api_keys_v1"
+private enum LocalEncryptedSecretStore {
+    private static let secretsDirName = "Secrets"
+    private static let keyFileName = ".vault.key"
+    private static let dataFileName = "provider_api_keys.enc"
+    
+    private static func secretsDirectoryURL() -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return appSupport
+            .appendingPathComponent("SnapLite", isDirectory: true)
+            .appendingPathComponent(secretsDirName, isDirectory: true)
+    }
+    
+    private static func ensureSecureDirectory() -> URL? {
+        guard let dir = secretsDirectoryURL() else { return nil }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            do {
+                try fm.createDirectory(
+                    at: dir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                return nil
+            }
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        var mutableDir = dir
+        try? mutableDir.setResourceValues(resourceValues)
+        return dir
+    }
+    
+    private static func writePrivateFile(_ data: Data, to destinationURL: URL, in directory: URL) -> Bool {
+        let fm = FileManager.default
+        let tempURL = directory.appendingPathComponent(".\(UUID().uuidString).tmp", isDirectory: false)
+        guard fm.createFile(
+            atPath: tempURL.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            return false
+        }
+        
+        do {
+            if fm.fileExists(atPath: destinationURL.path) {
+                _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: destinationURL)
+            }
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
+            return true
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            return false
+        }
+    }
+    
+    private static func loadOrCreateSymmetricKey(in directory: URL) -> SymmetricKey? {
+        let keyURL = directory.appendingPathComponent(keyFileName, isDirectory: false)
+        if let existingData = try? Data(contentsOf: keyURL), existingData.count == 32 {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+            return SymmetricKey(data: existingData)
+        }
+        let newKey = SymmetricKey(size: .bits256)
+        let rawKeyData = newKey.withUnsafeBytes { Data($0) }
+        guard writePrivateFile(rawKeyData, to: keyURL, in: directory) else {
+            return nil
+        }
+        return newKey
+    }
+    
+    private static func loadExistingSymmetricKey(in directory: URL) -> SymmetricKey? {
+        let keyURL = directory.appendingPathComponent(keyFileName, isDirectory: false)
+        guard let existingData = try? Data(contentsOf: keyURL), existingData.count == 32 else {
+            return nil
+        }
+        return SymmetricKey(data: existingData)
+    }
     
     static func loadApiKeys() -> [String: String] {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+        guard let dir = secretsDirectoryURL() else { return [:] }
+        let dataURL = dir.appendingPathComponent(dataFileName, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: dataURL.path),
+              let key = loadExistingSymmetricKey(in: dir),
+              let encryptedData = try? Data(contentsOf: dataURL),
+              let sealedBox = try? AES.GCM.SealedBox(combined: encryptedData),
+              let plaintext = try? AES.GCM.open(sealedBox, using: key),
+              let dict = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
             return [:]
         }
         return dict
@@ -125,33 +200,23 @@ private enum KeychainSecretStore {
     @discardableResult
     static func saveApiKeys(_ keys: [String: String]) -> Bool {
         let filtered = keys.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
+        guard let dir = ensureSecureDirectory() else { return false }
+        let dataURL = dir.appendingPathComponent(dataFileName, isDirectory: false)
         
         if filtered.isEmpty {
-            let status = SecItemDelete(baseQuery as CFDictionary)
-            return status == errSecSuccess || status == errSecItemNotFound
-        }
-        
-        guard let data = try? JSONEncoder().encode(filtered) else { return false }
-        let updateAttrs: [String: Any] = [kSecValueData as String: data]
-        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
-        if updateStatus == errSecSuccess {
+            if FileManager.default.fileExists(atPath: dataURL.path) {
+                try? FileManager.default.removeItem(at: dataURL)
+            }
             return true
         }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = data
-            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        
+        guard let key = loadOrCreateSymmetricKey(in: dir),
+              let plaintext = try? JSONEncoder().encode(filtered),
+              let sealedBox = try? AES.GCM.seal(plaintext, using: key),
+              let combined = sealedBox.combined else {
+            return false
         }
-        // 若旧条目属性冲突，删除后重建
-        SecItemDelete(baseQuery as CFDictionary)
-        var addQuery = baseQuery
-        addQuery[kSecValueData as String] = data
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        return writePrivateFile(combined, to: dataURL, in: dir)
     }
 }
 
@@ -201,7 +266,7 @@ final class AIConfig: ObservableObject {
     }
     
     /// 所有服务商的独立配置字典 [ProviderID: ProviderSettings]
-    /// 内存中保留完整字段以供 UI 绑定；落盘时 API Key 仅加密写入 macOS Keychain，UserDefaults 内置空脱敏
+    /// 内存中保留完整字段以供 UI 绑定；落盘时 API Key 仅通过本地 AES-256-GCM 加密落盘，UserDefaults 内置空脱敏
     @Published var providerSettings: [String: ProviderSettings] {
         didSet {
             Self.persistProviderSettings(providerSettings, to: defaults, defaultsKey: keyProviderSettingsDict)
@@ -214,8 +279,8 @@ final class AIConfig: ObservableObject {
         defaultsKey: String
     ) {
         let keyMap = dict.mapValues { $0.apiKey }
-        let savedToKeychain = KeychainSecretStore.saveApiKeys(keyMap)
-        if savedToKeychain {
+        let savedToVault = LocalEncryptedSecretStore.saveApiKeys(keyMap)
+        if savedToVault {
             let redacted = dict.mapValues { item in
                 ProviderSettings(apiKey: "", baseURL: item.baseURL, model: item.model)
             }
@@ -345,9 +410,9 @@ final class AIConfig: ObservableObject {
             }
         }
         
-        // 合并 macOS Keychain 中的加密 API Key（优先采用 Keychain，同时无缝吸收旧版明文 Key）
-        let keychainKeys = KeychainSecretStore.loadApiKeys()
-        for (providerId, secKey) in keychainKeys where !secKey.isEmpty {
+        // 合并本地 AES-256-GCM 加密文件中的所有 API Key（不触碰系统 Keychain，启动零弹窗）
+        let storedKeys = LocalEncryptedSecretStore.loadApiKeys()
+        for (providerId, secKey) in storedKeys where !secKey.isEmpty {
             var entry = settingsDict[providerId] ?? ProviderSettings()
             entry.apiKey = secKey
             settingsDict[providerId] = entry
@@ -355,7 +420,7 @@ final class AIConfig: ObservableObject {
         
         self.providerSettings = settingsDict
         
-        // 若检测到旧版 UserDefaults 中存在明文 Key，立即迁入 Keychain 并擦除 plist 明文残留
+        // 若检测到旧版 UserDefaults 中存在明文 Key，立即迁入本地加密存储并擦除 plist 明文残留
         if hadPlaintextKeyInDefaults || hasLegacyKey {
             Self.persistProviderSettings(settingsDict, to: defaults, defaultsKey: keyProviderSettingsDict)
             defaults.removeObject(forKey: keyLegacyApiKey)
