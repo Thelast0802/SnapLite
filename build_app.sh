@@ -9,14 +9,15 @@ APP_BUNDLE="build/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+APPEX_DIR="$CONTENTS_DIR/PlugIns/SnapLiteFinder.appex"
+APPEX_MACOS_DIR="$APPEX_DIR/Contents/MacOS"
 
 echo "==> 1. Preparing app bundle layout ($APP_BUNDLE)..."
 rm -rf "$APP_BUNDLE"
-mkdir -p "$MACOS_DIR"
-mkdir -p "$RESOURCES_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$APPEX_MACOS_DIR"
 
-echo "==> 2. Compiling ${APP_NAME} (Native Swift 6 / arm64, -Osize, WMO)..."
-SWIFT_FILES=$(find Sources/SnapLite -name "*.swift")
+echo "==> 2. Compiling ${APP_NAME} main binary (Native Swift 6 / arm64, -Osize, WMO)..."
+SWIFT_FILES=$(find Sources/SnapLite Sources/SnapLiteFinderKit -name "*.swift")
 
 swiftc -Osize -wmo \
   -target arm64-apple-macos14.0 \
@@ -35,12 +36,27 @@ swiftc -Osize -wmo \
   $SWIFT_FILES \
   -o "$MACOS_DIR/SnapLite"
 
-echo "==> 3. Stripping symbols for size optimization..."
-strip -u -r "$MACOS_DIR/SnapLite" 2>/dev/null || true
-chmod +x "$MACOS_DIR/SnapLite"
+echo "==> 3. Compiling SnapLiteFinder.appex FinderSync extension..."
+FINDER_SWIFT_FILES=$(find Sources/SnapLiteFinder Sources/SnapLiteFinderKit -name "*.swift")
 
-echo "==> 4. Copying Info.plist and Resources..."
+swiftc -Osize -wmo \
+  -target arm64-apple-macos14.0 \
+  -application-extension \
+  -framework Cocoa \
+  -framework FinderSync \
+  -framework Security \
+  -Xlinker -e -Xlinker _NSExtensionMain \
+  $FINDER_SWIFT_FILES \
+  -o "$APPEX_MACOS_DIR/SnapLiteFinder"
+
+echo "==> 4. Stripping symbols for size optimization..."
+strip -u -r "$MACOS_DIR/SnapLite" 2>/dev/null || true
+strip -S "$APPEX_MACOS_DIR/SnapLiteFinder" 2>/dev/null || true
+chmod +x "$MACOS_DIR/SnapLite" "$APPEX_MACOS_DIR/SnapLiteFinder"
+
+echo "==> 5. Copying Info.plists and Resources..."
 cp Info.plist "$CONTENTS_DIR/Info.plist"
+cp Resources/Finder/Info.plist "$APPEX_DIR/Contents/Info.plist"
 if [ -f "Resources/AppIcon.icns" ]; then
     cp Resources/AppIcon.icns "$RESOURCES_DIR/AppIcon.icns"
 fi
@@ -48,22 +64,69 @@ if [ -f "Resources/AppIcon.png" ]; then
     cp Resources/AppIcon.png "$RESOURCES_DIR/AppIcon.png"
 fi
 
-echo "==> 5. Clearing extended attributes & Ad-hoc signing app bundle..."
-xattr -cr "$APP_BUNDLE" 2>/dev/null || true
-codesign --force --deep --sign - "$APP_BUNDLE"
+echo "==> 6. Dual signing (Sandboxed FinderSync .appex + Non-sandboxed Host .app with shared App Group)..."
+ENT_DIR=$(mktemp -d /tmp/snaplite-ent.XXXXXX)
+trap 'rm -rf "$ENT_DIR"' EXIT
 
-echo "==> 6. Syncing to /Applications/${APP_NAME}.app..."
+SIGN_IDENTITY="${CODE_SIGN_IDENTITY:--}"
+GROUP_PREFIX="group"
+if [ "$SIGN_IDENTITY" != "-" ]; then
+    TEAM_ID=$(codesign -dvv "$MACOS_DIR/SnapLite" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}' | head -n 1)
+    if [ -n "$TEAM_ID" ] && [ "$TEAM_ID" != "not set" ]; then
+        GROUP_PREFIX="$TEAM_ID"
+    fi
+fi
+APP_GROUP_ID="${GROUP_PREFIX}.com.snaplite.finder"
+
+cat > "$ENT_DIR/finder.entitlements" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>${APP_GROUP_ID}</string>
+    </array>
+</dict>
+</plist>
+EOF
+
+cat > "$ENT_DIR/host.entitlements" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>${APP_GROUP_ID}</string>
+    </array>
+</dict>
+</plist>
+EOF
+
+xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+codesign --force --sign "$SIGN_IDENTITY" --entitlements "$ENT_DIR/finder.entitlements" "$APPEX_DIR"
+codesign --force --sign "$SIGN_IDENTITY" --entitlements "$ENT_DIR/host.entitlements" "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+
+echo "==> 7. Syncing to /Applications/${APP_NAME}.app & registering FinderSync extension..."
 if [ -d "/Applications" ]; then
     rm -rf "/Applications/${APP_NAME}.app"
     cp -R "$APP_BUNDLE" "/Applications/${APP_NAME}.app"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/${APP_NAME}.app" 2>/dev/null || true
+    pluginkit -a "/Applications/${APP_NAME}.app/Contents/PlugIns/SnapLiteFinder.appex" 2>/dev/null || true
+    pluginkit -e use -i com.snaplite.app.finder 2>/dev/null || true
     echo "   Synced to /Applications/${APP_NAME}.app successfully!"
 fi
 
 APP_SIZE=$(du -sh "$APP_BUNDLE" | cut -f1)
 BIN_SIZE=$(du -sh "$MACOS_DIR/SnapLite" | cut -f1)
+EXT_SIZE=$(du -sh "$APPEX_DIR" | cut -f1)
 echo "=========================================="
 echo "✅ Build Successful!"
-echo "   Bundle: $APP_BUNDLE & /Applications/${APP_NAME}.app"
-echo "   App Size: $APP_SIZE (Binary: $BIN_SIZE)"
+echo "   Bundle    : $APP_BUNDLE & /Applications/${APP_NAME}.app"
+echo "   App Size  : $APP_SIZE (Main: $BIN_SIZE, FinderExt: $EXT_SIZE)"
+echo "   App Group : $APP_GROUP_ID"
 echo "=========================================="

@@ -138,6 +138,11 @@ final class ClipboardHistoryPanel: NSPanel {
             }
         }
         
+        viewModel.onOpenMainSettings = { [weak self] in
+            self?.hidePanel()
+            AppDelegate.shared?.openSettingsHome()
+        }
+        
         viewModel.onOpenClipboardSettings = { [weak self] in
             self?.hidePanel()
             AppDelegate.shared?.openClipboardSettings()

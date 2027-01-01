@@ -19,6 +19,7 @@ final class ClipboardHistoryViewModel: ObservableObject {
     var onOpenTranslate: ((ClipboardItem) -> Void)?
     var onOpenAskAI: ((ClipboardItem) -> Void)?
     var onStartCapture: (() -> Void)?
+    var onOpenMainSettings: (() -> Void)?
     var onOpenClipboardSettings: (() -> Void)?
     var onTogglePreviewPane: ((Bool) -> Void)?
     var onClose: (() -> Void)?
@@ -512,6 +513,15 @@ struct ClipboardHistoryView: View {
             ) {
                 manager.clearUnpinnedHistory()
                 vm.ensureValidSelection()
+            }
+            
+            footerRow(
+                id: "mainSettings",
+                icon: "slider.horizontal.3",
+                title: "简映设置（主页）...",
+                shortcut: nil
+            ) {
+                vm.onOpenMainSettings?()
             }
             
             footerRow(

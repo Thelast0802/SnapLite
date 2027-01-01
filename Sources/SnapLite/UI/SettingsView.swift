@@ -7,6 +7,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case models = "models"
     case preferences = "preferences"
     case clipboard = "clipboard"
+    case finder = "finder"
     case offlineModels = "offlineModels"
     case shortcuts = "shortcuts"
     case about = "about"
@@ -19,6 +20,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .models: return "模型服务"
         case .preferences: return "划词配置"
         case .clipboard: return "剪贴板"
+        case .finder: return "访达右键"
         case .offlineModels: return "离线引擎"
         case .shortcuts: return "快捷指令"
         case .about: return "工具与权限"
@@ -31,6 +33,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .models: return "云端 AI 服务商"
         case .preferences: return "翻译与划词配置"
         case .clipboard: return "剪贴板历史管理"
+        case .finder: return "访达右键助手"
         case .offlineModels: return "本地神经引擎"
         case .shortcuts: return "快捷键设置"
         case .about: return "系统工具与权限"
@@ -43,6 +46,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .models: return "globe"
         case .preferences: return "doc.text"
         case .clipboard: return "doc.on.clipboard"
+        case .finder: return "cursorarrow.click.2"
         case .offlineModels: return "cpu"
         case .shortcuts: return "keyboard"
         case .about: return "briefcase"
@@ -656,6 +660,8 @@ struct SettingsView: View {
                             preferencesTabContent
                         case .clipboard:
                             clipboardTabContent
+                        case .finder:
+                            FinderSettingsView()
                         case .offlineModels:
                             offlineModelsTabContent
                         case .shortcuts:

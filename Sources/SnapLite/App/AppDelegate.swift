@@ -67,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         VisionOCRService.warmup()
         GlobalSelectionManager.shared.setup()
         ClipboardManager.shared.startMonitoring()
+        FinderCommandExecutor.shared.bootstrap()
         
         let hasCompletedOnboarding = UserDefaults.standard.bool(forKey: "SnapLite_HasCompletedOnboarding")
         let hasScreen = CaptureManager.hasScreenCaptureAccess()
@@ -192,7 +193,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         menu.addItem(clearItem)
         menu.addItem(NSMenuItem.separator())
         
-        menu.addItem(NSMenuItem(title: "打开主控制台 / 仪表盘...", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "设置...", action: #selector(openSettingsHome), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "访达右键设置...", action: #selector(openFinderSettings), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "剪贴板偏好设置...", action: #selector(openClipboardSettings), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "权限与授权向导...", action: #selector(openOnboardingGuide), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
@@ -296,6 +298,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         }
     }
     
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            _ = FinderCommandExecutor.shared.handleIncomingURL(url)
+        }
+    }
+
+    @objc func openFinderSettings() {
+        openSettings()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .selectSnapLiteSettingsTab, object: SettingsTab.finder.rawValue)
+        }
+    }
+
     @objc func openClipboardSettings() {
         openSettings()
         DispatchQueue.main.async {
@@ -710,8 +725,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         hudPanel = nil
     }
     
+    @objc func openSettingsHome() {
+        openSettings()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .selectSnapLiteSettingsTab, object: SettingsTab.dashboard.rawValue)
+        }
+    }
+
     @objc func openSettings() {
+        // 打开设置窗口时动态显示 Dock 图标，便于从其他应用切回设置页
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+            setupAppIcon()
+        }
+
         if let win = settingsWindow {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -743,6 +774,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let win = settingsWindow {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            openSettingsHome()
+        }
+        return true
+    }
     
     func windowWillClose(_ notification: Notification) {
         guard let closedWindow = notification.object as? NSWindow,
@@ -752,6 +796,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sele
         closedWindow.delegate = nil
         closedWindow.contentView = nil
         settingsWindow = nil
+
+        // 关闭设置窗口后立即隐藏 Dock 图标，保持仅在顶部菜单栏常驻运行
+        DispatchQueue.main.async { [weak self] in
+            guard self?.settingsWindow == nil else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
     
     @objc func openOnboardingGuide() {
